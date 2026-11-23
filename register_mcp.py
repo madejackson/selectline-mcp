@@ -31,10 +31,11 @@ def entry() -> dict:
         "command": PY,
         "args": [WRAPPER],
         "description": (
-            "SelectLine ERP (READ-ONLY): mobile API https://dc01:39104/slmobileApi + share "
-            "\\dc01\\selectline$. Tools are generated from swagger and only cover GET; the "
-            f"wrapper refuses every write. User plurality; credentials in {SECRETS}. "
-            f"Probe: {PY} {WRAPPER} --selftest"
+            "SelectLine ERP (READ-ONLY): API https://dc01:39104 (SessionId session auth, "
+            "ApplicationKey 8=Api) + share \\\\dc01\\selectline$. 68 tools, GET only; the "
+            "wrapper refuses every write, tenant switch, sign-out. Data routes 401 until the "
+            "plurality user gets an ERP application license (Api-only today). Credentials in "
+            f"{SECRETS}. Probe: {PY} {WRAPPER} --selftest"
         ),
     }
 
