@@ -7,10 +7,7 @@ read tools and prints the results. Run with the venv python:
 """
 from __future__ import annotations
 
-import json
-import subprocess
-import sys
-import time
+
 
 WRAP = sys.argv[1] if len(sys.argv) > 1 else "selectline_wrapper.py"
 PY = sys.executable
