@@ -60,9 +60,9 @@ slw.http = real_http
 b = sent.get("body") or {}
 check("login wrapped in credentialsDto", "credentialsDto" in b)
 inner = b.get("credentialsDto", {})
-check("camelCase user", "user" in inner and "User" not in inner)
-check("camelCase password", "password" in inner and "Password" not in inner)
-check("camelCase appKey as string", isinstance(inner.get("appKey"), str))
+check("PascalCase user (att_11/att_12 binding)", inner.get("User") == "u")
+check("PascalCase password", inner.get("Password") == "p")
+check("AppKey as string", isinstance(inner.get("AppKey"), str))
 check("login ok from session header", res.get("ok") is True)
 
 # 4. Share paths cannot reach anything outside the share.
