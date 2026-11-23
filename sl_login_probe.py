@@ -52,11 +52,14 @@ def brief(res: dict, label: str, show_body: int = 500) -> None:
 
 
 def main() -> None:
-    app_keys = {"Server": 0, "Erp": 1, "Accounting": 2, "Wages": 3, "ItemManager": 4,
-                "PcCashDesk": 5, "CashJournal": 6, "Mobile": 7, "Api": 8, "ApiBackend": 15}
-    for name, key in app_keys.items():
-        res = call("POST", "/api/SessionManagement/LogIn", {"User": USER, "Password": PASSWORD, "AppKey": key})
-        print(f"LogIn AppKey={name}({key}) -> {res['status']}")
+    keys = ["ApiBackend", "Api", "Mobile", "Erp", "Accounting", "Server", ""]
+    for app_key in keys:
+        body: dict = {"User": USER, "Password": PASSWORD}
+        if app_key:
+            body["AppKey"] = app_key
+        res = call("POST", "/api/SessionManagement/LogIn", body)
+        label = app_key or "(no AppKey)"
+        print(f"LogIn AppKey='{label}' -> {res['status']}")
         if res["status"] == 200:
             brief(res, "  response", 1200)
             token = ""
