@@ -1,19 +1,33 @@
 """End-to-end MCP stdio probe: initialize, tools/list, tools/call. READ-ONLY.
 
-Calls the wrapper over stdio exactly as the Plurality client does, then invokes
-read tools and prints the results. Run with the venv python:
+Reads stdout line-by-line as replies arrive (killing the child drops buffered
+output, which hid the tool results last time).
 
-    python sl_mcp_call_probe.py
+    python sl_mcp_call_probe.py [wrapper.py]
 """
 from __future__ import annotations
 
-
+import json
+import subprocess
+import sys
+import threading
+import time
 
 WRAP = sys.argv[1] if len(sys.argv) > 1 else "selectline_wrapper.py"
 PY = sys.executable
 
 p = subprocess.Popen([PY, WRAP], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                     stderr=subprocess.PIPE, text=True)
+                     stderr=subprocess.PIPE, text=True, encoding="utf-8")
+
+lines: list[str] = []
+
+
+def reader() -> None:
+    for line in p.stdout:
+        lines.append(line)
+
+
+threading.Thread(target=reader, daemon=True).start()
 
 
 def send(obj: dict) -> None:
@@ -26,21 +40,19 @@ send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
                  "clientInfo": {"name": "probe", "version": "1"}}})
 send({"jsonrpc": "2.0", "method": "notifications/initialized"})
 send({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
-send({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-      "params": {"name": "selectline_session", "arguments": {}}})
-send({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
-      "params": {"name": "selectline_api_get",
-                 "arguments": {"path": "/api/Accounting/Accounts"}}})
-send({"jsonrpc": "2.0", "id": 5, "method": "tools/call",
-      "params": {"name": "selectline_share_list", "arguments": {"path": "SL", "limit": 8}}})
-send({"jsonrpc": "2.0", "id": 6, "method": "tools/call",
-      "params": {"name": "selectline_api_get",
-                 "arguments": {"path": "/api/SessionManagement/SignOut"}}})
-time.sleep(25)
-p.kill()
-err = p.stderr.read()
+for rid, name, args in (
+    (3, "selectline_session", {}),
+    (4, "selectline_api_get", {"path": "/api/Accounting/Accounts"}),
+    (5, "selectline_share_list", {"path": "SL", "limit": 6}),
+    (6, "selectline_api_get", {"path": "/api/SessionManagement/SignOut"}),
+):
+    send({"jsonrpc": "2.0", "id": rid, "method": "tools/call",
+          "params": {"name": name, "arguments": args}})
 
-for line in p.stdout.read().splitlines():
+time.sleep(30)
+p.kill()
+
+for line in lines:
     try:
         d = json.loads(line)
     except Exception:
@@ -48,15 +60,14 @@ for line in p.stdout.read().splitlines():
     rid = d.get("id")
     if rid == 1:
         print("initialize:", d.get("result", {}).get("serverInfo"))
-    if rid == 2:
+    elif rid == 2:
         tools = d.get("result", {}).get("tools", [])
         ro = sum(1 for t in tools if (t.get("annotations") or {}).get("readOnlyHint"))
-        print(f"tools/list: {len(tools)} tools, {ro} readOnlyHint, {[t['name'] for t in tools][:12]}")
-    if rid in (3, 4, 5, 6):
+        print(f"tools/list: {len(tools)} tools, {ro} readOnlyHint, first {[t['name'] for t in tools][:10]}")
+    elif rid is not None:
         res = d.get("result", {})
-        text = ""
-        for c in res.get("content", [])[:1]:
-            text = c.get("text", "")
-        print(f"tools/call id={rid}: isError={res.get('isError')} :: {text[:420]}")
+        text = "".join(c.get("text", "") for c in res.get("content", [])[:1])
+        print(f"call id={rid}: isError={res.get('isError')} :: {text[:300]}")
+
 print("--- stderr tail ---")
-print("\n".join(err.splitlines()[-8:]))
+print("\n".join(p.stderr.read().splitlines()[-6:]))
