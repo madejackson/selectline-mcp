@@ -40,7 +40,7 @@ try:
 except ValueError:
     check("tenant PUT blocked", True)
 
-# 3. Login body shape: camelCase, wrapped in credentialsDto (att_13/att_14 binding facts).
+# 3. Login body = the proven shape (flat, PascalCase, int ApplicationKey).
 sent = {}
 
 

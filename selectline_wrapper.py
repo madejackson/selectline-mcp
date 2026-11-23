@@ -4,19 +4,28 @@ Runs on nb03 (Windows): the Plurality container has no route to dc01, so this is
 a LOCAL stdio MCP server in the Plurality client's mcp.json, like Outlook.
 
 HARD RULE - READ ONLY. No writes, ever, in production.
-  * HTTP: GET only, plus one allowlisted login POST (session handshake). Every
-    other method is refused BEFORE the request is built.
-  * Tenant selection (PUT /api/SessionManagement/SessionInformation) is NOT
-    exposed - it is a session mutation. GETs that need a tenant report 424.
-  * File share: listing/reading only; paths normalized, must stay in the share.
-  * Tool registration is fail-closed: swagger GETs become tools; non-GET is
-    dropped. No swagger (auth unavailable) -> only the static read tools.
+  * HTTP: GET only, plus the login handshake (POST SignIn). Every other method
+    is refused BEFORE the request is built.
+  * Tenant selection (PUT SessionInformation) is a session mutation: blocked by
+    default. Enable only with SL_ALLOW_TENANT_SELECT=1 (session-level, no data).
+  * File share: listing and reading only; paths normalized, stay inside share.
+  * Tool registration fail-closed: GET operations only.
 
-Auth, discovered from the API's own metadata + probes:
-  base  https://dc01:39104            (the /slmobileApi prefix 401s everything)
-  POST  /api/SessionManagement/LogIn  body {"credentialsDto":{"User","Password","AppKey"}}
-  session id returned in the "SessionId" header (WWW-Authenticate: SessionId)
-  402 AppKeyInvalid -> SL_APP_KEY is not licensed for this user
+Auth (proven on dc01):
+  POST https://dc01:39104/api/SessionManagement/SignIn   (FLAT body)
+       {"User":..,"Password":..,"ApplicationKey":8,"ComputerName":..}
+       -> 200 {"SessionId":"..","RefreshToken":".."}
+  Send header "SessionId: <id>" on every request. ApplicationKeyDto ints:
+  Server0 Erp1 Accounting2 Wages3 ItemManager4 PcCashDesk5 CashJournal6 Mobile7
+  Api8 Bde9 Mde10 Shopware11 Shipping12 Production13 Crm14 ApiBackend15 ...
+  /api/SessionManagement/LogIn is NOT usable here: its AppKey field is a String
+  and every value gives 402 AppKeyInvalid.
+  Data routes answer 424 until a tenant is active (204 = none selected).
+
+Swagger 401s even with a session, so the GET catalog is read from the API's own
+XML doc on the share:
+  \\dc01\selectline$\Mobile Anwendungen\SelectLine API Backend\ERP.Net\
+      SelectLine.Server.DataTransfer.xml
 """
 from __future__ import annotations
 
@@ -34,32 +43,31 @@ from pathlib import Path
 
 BASE = os.environ.get("SL_API_BASE", "https://dc01:39104").rstrip("/")
 SHARE = os.environ.get("SL_SHARE", r"\\dc01\selectline$")
+ROUTES_XML = os.environ.get(
+    "SL_ROUTES_XML",
+    r"Mobile Anwendungen\SelectLine API Backend\ERP.Net\SelectLine.Server.DataTransfer.xml",
+)
 TLS_VERIFY = os.environ.get("SL_TLS_VERIFY", "0") == "1"
 TIMEOUT = float(os.environ.get("SL_TIMEOUT", "30"))
-SWAGGER_TIMEOUT = float(os.environ.get("SL_SWAGGER_TIMEOUT", "8"))
 MAX_BODY = int(os.environ.get("SL_MAX_BODY", "200000"))
 MAX_ITEMS = int(os.environ.get("SL_MAX_ITEMS", "200"))
 MAX_TEXT = int(os.environ.get("SL_MAX_TEXT", "20000"))
-LOGIN_PATH = os.environ.get("SL_LOGIN_PATH", "/api/SessionManagement/LogIn")
-AUTH_PATHS = {LOGIN_PATH}
+MAX_TOOLS = int(os.environ.get("SL_MAX_TOOLS", "60"))
+SIGNIN_PATH = os.environ.get("SL_LOGIN_PATH", "/api/SessionManagement/SignIn")
+AUTH_PATHS = {SIGNIN_PATH}
 SESSION_HEADER = os.environ.get("SL_SESSION_HEADER", "SessionId")
-APP_KEY = os.environ.get("SL_APP_KEY", "Api")
+APP_KEY = int(os.environ.get("SL_APP_KEY", "8"))
+COMPUTER = os.environ.get("SL_COMPUTER", os.environ.get("COMPUTERNAME", "nb03"))
+ALLOW_TENANT_SELECT = os.environ.get("SL_ALLOW_TENANT_SELECT", "0") == "1"
+TENANT_PATH = "/api/SessionManagement/SessionInformation"
 
 USER = os.environ.get("SL_USER", "")
 PASSWORD = os.environ.get("SL_PASSWORD", "")
 
-SWAGGER_PATHS = (
-    "/swagger/v1/swagger.json",
-    "/swagger.json",
-    "/api/swagger.json",
-    "/help/swagger.json",
-    "/openapi.json",
-    "/api-docs",
-)
+SWAGGER_PATHS = ("/swagger/v1/swagger.json", "/swagger.json", "/help/swagger.json")
 
 
 def _load_secrets_file() -> None:
-    """Fill SL_USER / SL_PASSWORD / SL_APP_KEY from secrets.env beside this script."""
     global USER, PASSWORD, APP_KEY
     env_file = Path(__file__).with_name("secrets.env")
     if not env_file.exists():
@@ -74,8 +82,11 @@ def _load_secrets_file() -> None:
             USER = value
         elif key == "SL_PASSWORD" and not PASSWORD:
             PASSWORD = value
-        elif key == "SL_APP_KEY" and APP_KEY == "Api":
-            APP_KEY = value
+        elif key == "SL_APP_KEY":
+            try:
+                APP_KEY = int(value)
+            except ValueError:
+                pass
 
 
 def _ssl_context() -> ssl.SSLContext:
@@ -99,10 +110,13 @@ def _headers() -> dict[str, str]:
 
 def http(method: str, path: str, query: dict | None = None, body: dict | None = None,
          timeout: float | None = None) -> dict:
-    """Issue a request. GET only, plus the login allowlist. Fail-closed."""
+    """Issue a request. GET only, plus the login allowlist (+ tenant PUT if opted in)."""
     method = method.upper()
     clean = path if path.startswith("/") else "/" + path
-    if method != "GET" and clean not in AUTH_PATHS:
+    allowed = method == "GET" or clean in AUTH_PATHS
+    if method == "PUT" and clean == TENANT_PATH and ALLOW_TENANT_SELECT:
+        allowed = True
+    if not allowed:
         raise ValueError(f"blocked: {method} {clean} is not read-only")
     url = BASE + clean
     if query:
@@ -114,94 +128,51 @@ def http(method: str, path: str, query: dict | None = None, body: dict | None = 
     try:
         with urllib.request.urlopen(req, timeout=timeout or TIMEOUT, context=_ssl_context()) as resp:
             raw = resp.read(MAX_BODY + 1)
-            out = {"status": resp.status,
-                   "body": raw[:MAX_BODY].decode("utf-8", "replace"),
-                   "truncated": len(raw) > MAX_BODY}
-            sid = resp.headers.get(SESSION_HEADER)
-            if sid:
-                out["session_id"] = sid
-            return out
+            return {"status": resp.status, "body": raw[:MAX_BODY].decode("utf-8", "replace"),
+                    "truncated": len(raw) > MAX_BODY}
     except urllib.error.HTTPError as exc:
-        detail = ""
         try:
             detail = exc.read(4000).decode("utf-8", "replace")
         except Exception:  # noqa: BLE001
-            pass
+            detail = ""
         return {"status": exc.code, "body": detail, "error": True}
     except Exception as exc:  # noqa: BLE001
         return {"status": 0, "body": "", "error": True, "error_text": f"{type(exc).__name__}: {exc}"}
 
 
 def login(force: bool = False) -> dict:
-    """Session handshake. The login POST is the only non-GET traffic ever sent."""
+    """Session handshake: POST SignIn, flat body. Nothing else is ever posted."""
     global _session_id
     if _session_id and not force:
         return {"ok": True, "mode": "session", "cached": True}
     if not USER:
         return {"ok": False, "why": "no credentials configured (SL_USER / secrets.env)"}
-    res = http("POST", LOGIN_PATH,
-               body={"credentialsDto": {"User": USER, "Password": PASSWORD, "AppKey": APP_KEY}})
-    sid = res.get("session_id")
-    if not sid:
-        try:
-            data = json.loads(res.get("body", ""))
-            if isinstance(data, dict):
-                for key in ("SessionId", "PublicSessionId", "sessionId", "Token"):
-                    if data.get(key):
-                        sid = str(data[key])
-                        break
-        except json.JSONDecodeError:
-            pass
+    res = http("POST", SIGNIN_PATH,
+               body={"User": USER, "Password": PASSWORD, "ApplicationKey": APP_KEY,
+                     "ComputerName": COMPUTER})
+    sid = ""
+    force_pw = False
+    try:
+        data = json.loads(res.get("body", ""))
+        if isinstance(data, dict):
+            sid = str(data.get("SessionId") or data.get("sessionid") or "")
+            force_pw = bool(data.get("ForcePasswordChange"))
+    except json.JSONDecodeError:
+        pass
     if res.get("status") == 200 and sid:
         _session_id = sid
-        return {"ok": True, "mode": "session", "app_key": APP_KEY, "login_status": 200}
-    out = {"ok": False, "app_key": APP_KEY, "login_status": res.get("status"),
-           "login_body": (res.get("body") or "")[:500]}
-    if res.get("status") == 402:
-        out["hint"] = ("402 AppKeyInvalid: SL_APP_KEY is not licensed for this user. "
-                       "Set SL_APP_KEY in secrets.env to a licensed application key "
-                       "(ApplicationKeyDto: Api, ApiBackend, Mobile, Erp, ...).")
-    elif res.get("status") == 400:
-        out["hint"] = "400: body did not bind - shape must be {credentialsDto:{User,Password,AppKey}}"
-    return out
+        return {"ok": True, "mode": "session", "application_key": APP_KEY,
+                "force_password_change": force_pw}
+    return {"ok": False, "application_key": APP_KEY, "login_status": res.get("status"),
+            "login_body": (res.get("body") or "")[:400],
+            "hint": "401 -> credentials rejected; 402 -> SL_APP_KEY not licensed"}
 
 
 # ---------------------------------------------------------------- API tools
 
 
-def fetch_swagger() -> dict | None:
-    for candidate in SWAGGER_PATHS:
-        res = http("GET", candidate, timeout=SWAGGER_TIMEOUT)
-        if res.get("status") == 401:
-            login(force=True)
-            res = http("GET", candidate, timeout=SWAGGER_TIMEOUT)
-        if res.get("status") == 200 and res["body"].lstrip().startswith("{"):
-            try:
-                return json.loads(res["body"])
-            except json.JSONDecodeError:
-                continue
-    return None
-
-
-def api_help() -> dict:
-    """Swagger document: title, version, read-only (GET) operations."""
-    doc = fetch_swagger()
-    if doc is None:
-        return {"ok": False, "why": "swagger not readable (auth failed - see selectline_probe)",
-                "tried": list(SWAGGER_PATHS), "auth": login()}
-    gets = []
-    for path, item in (doc.get("paths") or {}).items():
-        for method, op in (item or {}).items():
-            if method.lower() == "get":
-                gets.append({"path": path, "operationId": op.get("operationId", "")})
-    return {"ok": True, "title": (doc.get("info") or {}).get("title", ""),
-            "version": (doc.get("info") or {}).get("version", ""),
-            "get_operations": sorted(gets, key=lambda g: g["path"]),
-            "get_count": len(gets)}
-
-
 def api_get(path: str, query: dict | None = None) -> dict:
-    """Generic read-only GET, with lazy login on 401."""
+    """Read-only GET with lazy login on 401."""
     res = http("GET", path, query=query)
     if res.get("status") == 401:
         login(force=True)
@@ -213,15 +184,28 @@ def api_get(path: str, query: dict | None = None) -> dict:
     except json.JSONDecodeError:
         pass
     if res.get("status") == 424:
-        res["hint"] = ("424: active tenant required. This tool is read-only and will not "
-                       "call PUT /api/SessionManagement/SessionInformation; select the "
-                       "tenant in the SelectLine client first, then retry.")
+        res["hint"] = ("424: no active tenant. Read-only mode will not call PUT "
+                       f"{TENANT_PATH}; set SL_ALLOW_TENANT_SELECT=1 to allow a "
+                       "session-level tenant change, or select it in the SelectLine client.")
     return res
 
 
 def tenants() -> dict:
-    """GET /api/SessionManagement/SessionInformation -> tenants + session info."""
-    return api_get("/api/SessionManagement/SessionInformation")
+    """GET SessionInformation: session + tenants (204 = none selected)."""
+    res = api_get(TENANT_PATH)
+    if res.get("status") == 204:
+        res["hint"] = "204: no tenant selected in this session; switching is a mutation (blocked by default)"
+    return res
+
+
+def tenant_list() -> dict:
+    """GET /api/Tenants-style routes that do not need an active tenant."""
+    out = {}
+    for path in ("/api/Accounting/Tenants", "/api/SampleTenants", "/api/CloudServices/Tenants"):
+        res = api_get(path)
+        out[path] = {"status": res.get("status"),
+                     "data": str(res.get("json") if "json" in res else res.get("body", ""))[:1200]}
+    return out
 
 
 # ------------------------------------------------------------- share tools
@@ -230,10 +214,9 @@ def tenants() -> dict:
 def _share_path(path: str) -> str:
     r"""Resolve a share-relative path, refusing anything outside the share.
 
-    Windows semantics (ntpath) on purpose: this server runs on nb03, and the
-    guard must not depend on the interpreter's host separators.
-    A leading separator means rooted/UNC - refused, so another host cannot be
-    silently mapped into this share.
+    Windows semantics (ntpath) on purpose: this runs on nb03 and the guard must
+    not depend on the interpreter's host separators. A leading separator means
+    rooted/UNC - refused, so another host cannot be mapped into this share.
     """
     root = ntpath.normpath(SHARE)
     raw = (path or "").replace("/", "\\")
@@ -253,8 +236,7 @@ def _share_path(path: str) -> str:
 def share_list(path: str = "", limit: int = MAX_ITEMS) -> dict:
     """List a directory on the read-only share (no writes)."""
     target = _share_path(path)
-    entries = []
-    truncated = False
+    entries, truncated = [], False
     with os.scandir(target) as it:
         for entry in it:
             try:
@@ -262,8 +244,7 @@ def share_list(path: str = "", limit: int = MAX_ITEMS) -> dict:
                 size, mtime = st.st_size, st.st_mtime
             except OSError:
                 size, mtime = None, None
-            entries.append({"name": entry.name, "is_dir": entry.is_dir(),
-                            "size": size, "modified": mtime})
+            entries.append({"name": entry.name, "is_dir": entry.is_dir(), "size": size, "modified": mtime})
             if len(entries) >= limit:
                 truncated = True
                 break
@@ -282,16 +263,71 @@ def share_read_text(path: str, max_bytes: int = MAX_TEXT) -> dict:
             "truncated": len(raw) > max_bytes}
 
 
+# ------------------------------------------- GET catalog from the API XML doc
+
+ROUTE_LINE = re.compile(rb"\b(GET)\s+(/api/[A-Za-z0-9_/{}.-]+)")
+PLACEHOLDER = re.compile(r"\{([A-Za-z0-9_]+)\}")
+
+
+def routes_from_share() -> list[dict]:
+    """Unique GET operations, read from the API's XML doc on the share."""
+    try:
+        target = _share_path(ROUTES_XML)
+        with open(target, "rb") as fh:
+            data = fh.read(8_000_000)
+    except OSError:
+        return []
+    seen: dict[str, dict] = {}
+    for m in ROUTE_LINE.finditer(data):
+        path = m.group(2).decode("ascii", "replace").rstrip("/")
+        if path not in seen:
+            seen[path] = {"path": path, "method": "get", "name": _safe_name("", path),
+                          "summary": f"GET {path}",
+                          "params": [{"name": p, "in": "path", "required": True, "type": "string"}
+                                     for p in PLACEHOLDER.findall(path)]}
+    return sorted(seen.values(), key=lambda o: o["path"])
+
+
+def fetch_swagger() -> dict | None:
+    for candidate in SWAGGER_PATHS:
+        res = http("GET", candidate, timeout=8)
+        if res.get("status") == 401:
+            login(force=True)
+            res = http("GET", candidate, timeout=8)
+        if res.get("status") == 200 and res["body"].lstrip().startswith("{"):
+            try:
+                return json.loads(res["body"])
+            except json.JSONDecodeError:
+                continue
+    return None
+
+
+def api_help() -> dict:
+    """Swagger if the server exposes it, else the XML-doc GET catalog."""
+    doc = fetch_swagger()
+    if doc:
+        gets = [{"path": p, "operationId": op.get("operationId", "")}
+                for p, item in (doc.get("paths") or {}).items()
+                for m, op in (item or {}).items() if m.lower() == "get"]
+        return {"ok": True, "source": "swagger", "title": (doc.get("info") or {}).get("title", ""),
+                "version": (doc.get("info") or {}).get("version", ""),
+                "get_operations": sorted(gets, key=lambda g: g["path"]), "get_count": len(gets)}
+    ops = routes_from_share()
+    return {"ok": bool(ops), "source": _share_path(ROUTES_XML), "get_count": len(ops),
+            "get_operations": [{"path": o["path"], "operationId": o["name"]} for o in ops]}
+
+
 def share_probe() -> dict:
-    """Connectivity report: API root, auth, swagger, tenants, share. No writes."""
-    out: dict = {"api_base": BASE, "share": SHARE, "app_key": APP_KEY}
+    """Connectivity report: API root, auth, tenants, route count, share. No writes."""
+    out: dict = {"api_base": BASE, "share": SHARE, "application_key": APP_KEY}
     out["root"] = http("GET", "/")
     out["auth"] = login(force=True)
-    out["swagger"] = api_help()
-    if out["auth"].get("ok"):
-        t = tenants()
-        data = t.get("json") if "json" in t else t.get("body", "")
-        out["tenants"] = {"status": t.get("status"), "data": str(data)[:1500]}
+    t = tenants()
+    out["tenants"] = {"status": t.get("status"),
+                      "data": str(t.get("json") if "json" in t else t.get("body", ""))[:1200],
+                      "hint": t.get("hint")}
+    ops = routes_from_share()
+    out["routes"] = {"count": len(ops), "first": [o["path"] for o in ops[:20]]}
     try:
         listing = share_list("")
         out["share"] = {"ok": True, "count": listing["count"],
@@ -307,31 +343,31 @@ def share_probe() -> dict:
 def _safe_name(operation_id: str, path: str) -> str:
     raw = operation_id or path
     slug = re.sub(r"[^a-z0-9]+", "_", raw.lower()).strip("_")
+    slug = re.sub(r"^api_", "", slug)
     return f"sl_{slug}"[:60]
 
 
 def swagger_get_operations(doc: dict) -> list[dict]:
-    """Every GET operation in the swagger document, with its parameters."""
+    if not doc:
+        return []
     ops = []
     for path, item in (doc.get("paths") or {}).items():
         for method, op in (item or {}).items():
             if method.lower() != "get":
                 continue
-            params = []
-            for p in (op.get("parameters") or []):
-                if p.get("in") in ("query", "path"):
-                    params.append({"name": p.get("name", ""), "in": p.get("in"),
-                                   "required": bool(p.get("required")),
-                                   "type": (p.get("schema") or {}).get("type") or p.get("type", "string")})
             ops.append({"path": path, "method": "get",
                         "name": _safe_name(op.get("operationId", ""), path),
                         "summary": op.get("summary") or op.get("description") or f"GET {path}",
-                        "params": params})
+                        "params": [{"name": p.get("name", ""), "in": p.get("in"),
+                                    "required": bool(p.get("required")),
+                                    "type": (p.get("schema") or {}).get("type") or "string"}
+                                   for p in (op.get("parameters") or [])
+                                   if p.get("in") in ("query", "path")]})
     return sorted(ops, key=lambda o: o["path"])
 
 
 def add_dynamic_tool(mcp, op: dict, annotations) -> bool:
-    """Expose one swagger GET as an MCP tool. Non-GET is refused (fail-closed)."""
+    """Expose one GET operation as an MCP tool. Non-GET refused (fail-closed)."""
     if op.get("method", "get") != "get":
         return False
     template = op["path"]
@@ -352,7 +388,7 @@ def add_dynamic_tool(mcp, op: dict, annotations) -> bool:
         return api_get(filled, query)
 
     tool.__name__ = op["name"]
-    tool.__doc__ = f"{op['summary']} (read-only GET {op['path']}; parameters: {op['params']})"
+    tool.__doc__ = f"{op.get('summary', 'GET ' + template)} (read-only GET {template}; params {op.get('params')})"
     try:
         mcp.tool(name=op["name"], description=tool.__doc__, annotations=annotations)(tool)
         return True
@@ -361,24 +397,24 @@ def add_dynamic_tool(mcp, op: dict, annotations) -> bool:
 
 
 def register(mcp) -> dict:
-    """Register static read tools, then one MCP tool per swagger GET."""
+    """Static read tools + one MCP tool per GET operation (swagger, else XML doc)."""
     from mcp.types import ToolAnnotations
 
     ro = ToolAnnotations(readOnlyHint=True, openWorldHint=True)
 
     @mcp.tool(annotations=ro)
     def selectline_probe() -> dict:
-        """Connectivity report: API root, auth, swagger, tenants, share listing."""
+        """Connectivity report: API root, auth, tenants, route count, share listing."""
         return share_probe()
 
     @mcp.tool(annotations=ro)
     def selectline_api_help() -> dict:
-        """Swagger summary: title, version, every GET operation."""
+        """Catalog of read-only GET operations (swagger, else the API XML doc)."""
         return api_help()
 
     @mcp.tool(annotations=ro)
     def selectline_api_get(path: str, query_json: str = "{}") -> dict:
-        """Read-only GET on the mobile API, e.g. '/api/SessionManagement/SessionInformation'."""
+        """Read-only GET on the mobile API, e.g. '/api/Accounting/Accounts'."""
         try:
             query = json.loads(query_json) if query_json else {}
         except json.JSONDecodeError as exc:
@@ -388,32 +424,45 @@ def register(mcp) -> dict:
         return api_get(path, query)
 
     @mcp.tool(annotations=ro)
-    def selectline_tenants() -> dict:
-        """List tenants (GET SessionInformation). Tenant switching is not exposed - read-only."""
+    def selectline_session() -> dict:
+        """Current session info (GET SessionInformation; 204 = no tenant selected)."""
         return tenants()
 
     @mcp.tool(annotations=ro)
+    def selectline_tenants() -> dict:
+        """List tenants from tenant routes. Tenant switching is blocked - read-only."""
+        return tenant_list()
+
+    @mcp.tool(annotations=ro)
+    def selectline_routes() -> dict:
+        """List GET operations available on the mobile API."""
+        ops = routes_from_share()
+        return {"ok": bool(ops), "source": _share_path(ROUTES_XML), "get_count": len(ops),
+                "get_operations": ops}
+
+    @mcp.tool(annotations=ro)
     def selectline_share_list(path: str = "", limit: int = MAX_ITEMS) -> dict:
-        """List a directory on \\\\dc01\\selectline$ (read-only)."""
+        r"""List a directory on \\dc01\selectline$ (read-only)."""
         return share_list(path, limit)
 
     @mcp.tool(annotations=ro)
     def selectline_share_read_text(path: str, max_bytes: int = MAX_TEXT) -> dict:
-        """Read a text file from \\\\dc01\\selectline$ (read-only)."""
+        r"""Read a text file from \\dc01\selectline$ (read-only)."""
         return share_read_text(path, max_bytes)
 
-    kept: list[str] = []
-    dropped: list[str] = []
-    doc = fetch_swagger()
-    if doc:
-        for op in swagger_get_operations(doc)[:80]:
-            if add_dynamic_tool(mcp, op, ro):
-                kept.append(op["name"])
-            else:
-                dropped.append(op["name"])
-    return {"static": ["selectline_probe", "selectline_api_help", "selectline_api_get",
-                       "selectline_tenants", "selectline_share_list", "selectline_share_read_text"],
-            "dynamic_kept": kept, "dynamic_dropped": dropped}
+    ops = swagger_get_operations(fetch_swagger())
+    source = "swagger"
+    if not ops:
+        ops, source = routes_from_share(), "xml-doc"
+    kept = []
+    for op in ops[:MAX_TOOLS]:
+        if add_dynamic_tool(mcp, op, ro):
+            kept.append(op["name"])
+    return {"source": source,
+            "static": ["selectline_probe", "selectline_api_help", "selectline_api_get",
+                       "selectline_session", "selectline_tenants", "selectline_routes",
+                       "selectline_share_list", "selectline_share_read_text"],
+            "dynamic_kept": kept}
 
 
 def main() -> None:
@@ -428,17 +477,7 @@ def main() -> None:
     log = logging.getLogger("selectline_mcp")
 
     if args.selftest:
-        report = share_probe()
-        swagger = report.get("swagger") or {}
-        print(json.dumps({
-            "api_base": report["api_base"], "app_key": report["app_key"],
-            "root_status": (report.get("root") or {}).get("status"),
-            "auth": report.get("auth"),
-            "swagger_ok": swagger.get("ok"), "swagger_title": swagger.get("title"),
-            "get_count": swagger.get("get_count"),
-            "first_gets": [g["path"] for g in (swagger.get("get_operations") or [])[:25]],
-            "tenants": report.get("tenants"), "share": report.get("share"),
-        }, indent=2, ensure_ascii=False))
+        print(json.dumps(share_probe(), indent=2, ensure_ascii=False)[:4000])
         return
 
     from mcp.server.fastmcp import FastMCP
@@ -446,16 +485,17 @@ def main() -> None:
     mcp = FastMCP(
         "selectline",
         instructions=(
-            "SelectLine ERP, READ-ONLY. API base https://dc01:39104, session auth "
-            "(SessionId header); swagger-derived tools cover GET operations only. "
-            "selectline_api_get is the generic read tool, selectline_tenants lists tenants. "
-            "selectline_share_list / selectline_share_read_text read \\\\dc01\\selectline$. "
-            "Never write, post, delete, select tenants, or change configuration - production data."
+            "SelectLine ERP, READ-ONLY. Base https://dc01:39104, SessionId session auth. "
+            "Tools are GET operations only; selectline_api_get is the generic read tool, "
+            "selectline_routes lists them, selectline_session shows the session/tenant. "
+            "selectline_share_list / selectline_share_read_text read \\dc01\\selectline$. "
+            "Most data routes need an active tenant (424) - select it in the SelectLine "
+            "client. Never write, post, delete, switch tenant, or change config."
         ),
     )
     report = register(mcp)
-    log.info("selectline tools: %d dynamic (kept), %d dropped, %d static",
-             len(report["dynamic_kept"]), len(report["dynamic_dropped"]), len(report["static"]))
+    log.info("selectline tools: %d static, %d dynamic (%s)",
+             len(report["static"]), len(report["dynamic_kept"]), report["source"])
     mcp.run(transport="stdio")
 
 
