@@ -1,4 +1,4 @@
-"""Read-only MCP server for the SelectLine ERP (mobile API + file share).
+r"""Read-only MCP server for the SelectLine ERP (mobile API + file share).
 
 Runs on nb03 (Windows): the Plurality container has no route to dc01, so this is
 a LOCAL stdio MCP server in the Plurality client's mcp.json, like Outlook.
