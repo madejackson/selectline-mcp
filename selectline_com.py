@@ -1,15 +1,21 @@
 r"""SelectLine XFakt COM server - journals (Kontakte) on EXISTING addresses.
 
-nb03, 64-bit Python. ProgID XFakt.App -> CLSID {2D5F94E3-E945-11D3-939F-0080C8FA308C}
--> LocalServer32 "C:\Program Files\SelectLine\SelectLineClient.exe" /COM.
+nb03, 32-bit venv Python: ProgID XFakt.App -> CLSID {2D5F94E3-E945-11D3-939F-0080C8FA308C}
+-> LocalServer32 (WOW6432Node) C:\Program Files (x86)\SelectLineSQL\AuftragCHSQL.exe.
 
-The spawned instance starts unauthenticated (LoginReady=False, Login() always
-raises E_UNEXPECTED). The Outlook add-in works by riding an ALREADY LOGGED-IN
-client session, so use sl_com_bind_running() while your SelectLine client is
-open and logged in. Fallback: Login(Mandant, Passwort) from secrets.env.
+Auth reality (measured): a spawned instance starts unauthenticated (LoginReady=False,
+every property -> 0x8000FFFF) and Login() fails for every arg combo, because nb03 has no
+tenant configured (no AppData\Roaming\SelectLine\sl-einstellungen.xml; registry has only
+'Installation'). The already-running logged-in client registers NOTHING in the ROT (only
+Outlook.Application is registered), so there is nothing to bind to. The Outlook add-in
+works because it runs in-process.
 
-Writes require confirm=true. Credentials: secrets.env SL_COM_MANDANT /
-SL_COM_USER / SL_COM_PASSWORD (all optional; needed only for sl_com_login).
+Credentials: secrets.env SL_COM_MANDANT / SL_COM_PASSWORD must be a SelectLine CLIENT
+user. (The MobileApi licence 'plurality' is SQL-auth-rejected and read-only, so it cannot
+authenticate COM.) Writes require confirm=true.
+
+Journal storage note: live journals are DMS archive objects (ARCHIV / ARCHIVOBJEKT /
+ARCHIVOBJEKTLINK -> \\dc01\selectline$\Archiv\); CRM_KONTAKTE is legacy (latest 2014).
 """
 from __future__ import annotations
 
@@ -22,27 +28,20 @@ from mcp.types import ToolAnnotations
 _app = None
 ALLOWED = {"Betreff", "Text", "Richtung", "KontaktArtId", "KontaktStatusId",
            "KontaktDatum", "IsPrivateContact", "Label"}
+SECRETS_KEYS = ("SL_COM_MANDANT", "SL_COM_USER", "SL_COM_PASSWORD")
 
 
 def _secrets() -> dict:
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "secrets.env")
     out = {}
-    with open(path, encoding="utf-8") as fh:
+    if not os.path.exists(path):
+        return out
+    with open(path, encoding="utf-8", errors="replace") as fh:
         for line in fh:
             if "=" in line and not line.startswith("#"):
                 k, v = line.split("=", 1)
                 out[k.strip()] = v.strip()
     return out
-
-
-def _state(app) -> dict:
-    def get(name):
-        try:
-            return str(getattr(app, name))[:40]
-        except Exception:
-            return None
-    return {"ready": _safe_ready(app), "mandant": get("Mandant"),
-            "benutzer": get("Benutzer"), "sqlserver": get("SQLServer")}
 
 
 def _safe_ready(app):
@@ -52,8 +51,19 @@ def _safe_ready(app):
         return None
 
 
+def _state(app) -> dict:
+    def get(name):
+        fn = getattr(app, name, None)
+        try:
+            return str(fn() if callable(fn) else fn)[:40]
+        except Exception:
+            return None
+    return {"ready": _safe_ready(app), "mandant": get("Mandant"),
+            "benutzer": get("Benutzer"), "sqlserver": get("SQLServer")}
+
+
 def _bind_running():
-    """Bind to the running, logged-in SelectLine client via the Running Object Table."""
+    """Bind a running, logged-in SelectLine COM object from the Running Object Table."""
     global _app
     import pythoncom
 
@@ -61,13 +71,17 @@ def _bind_running():
     ctx = pythoncom.CreateBindCtx(0)
     for mk in rot.EnumRunning():
         name = mk.GetDisplayName(ctx, None)
-        if "XFakt" not in name and "SelectLine" not in name and "Auftrag" not in name:
+        if "2D5F94E" not in name.upper():
             continue
         obj = rot.GetObject(mk)
         if obj is not None and _safe_ready(obj):
-            _app = obj
-            return obj
-    raise RuntimeError("no logged-in SelectLine client in the ROT - open the client, log in, retry")
+            import win32com.client as wc
+
+            _app = wc.WrapPyIUnknown(obj)
+            return _app
+    raise RuntimeError(
+        "no logged-in SelectLine COM object in the ROT (the client registers nothing "
+        "there today) - use sl_com_login with a SelectLine client user instead")
 
 
 def _app_instance():
@@ -78,13 +92,20 @@ def _app_instance():
         return _bind_running()
     except Exception:
         pass
+    s = _secrets()
+    pw = s.get("SL_COM_PASSWORD", "")
+    if not pw:
+        raise RuntimeError(
+            "not authenticated and no credentials configured - set SL_COM_MANDANT and "
+            "SL_COM_PASSWORD in secrets.env (a SelectLine client user with CRM rights). "
+            "The read-only MobileApi licence user cannot authenticate COM.")
     import win32com.client as wc
 
-    s = _secrets()
     app = wc.Dispatch("XFakt.App")
-    app.Login(s.get("SL_COM_MANDANT", ""), s.get("SL_COM_PASSWORD", ""))
+    if not app.Login(s.get("SL_COM_MANDANT", ""), pw):
+        raise RuntimeError("Login() refused (returned False) for the configured mandant")
     _app = app
-    return _app
+    return app
 
 
 def _feldliste(app):
@@ -107,7 +128,7 @@ def _feldliste(app):
 
 def _addr(adr) -> dict:
     out = {}
-    for name in ("AdressID", "AdressBK", "Name", "EMailAdresse"):
+    for name in ("AdressID", "AdressBK", "Firma", "Name", "EMailAdresse"):
         try:
             out[name] = getattr(adr, name)
         except Exception:
@@ -122,13 +143,16 @@ WO = ToolAnnotations(readOnlyHint=False, openWorldHint=True, idempotentHint=Fals
 
 @mcp.tool(annotations=RO)
 def sl_com_status() -> dict:
-    """XFakt session state (read-only): ready/mandant/benutzer/sqlserver."""
-    return _state(_app_instance())
+    """XFakt session state (read-only) + which credential keys exist in secrets.env."""
+    st = _state(_app_instance())
+    s = _secrets()
+    st["secrets_present"] = [k for k in SECRETS_KEYS if s.get(k)]
+    return st
 
 
 @mcp.tool(annotations=RO)
 def sl_com_rot() -> dict:
-    """List Running Object Table entries (read-only) - shows a logged-in client to bind to."""
+    """List Running Object Table entries (read-only) - shows what can be bound to."""
     import pythoncom
 
     rot = pythoncom.GetRunningObjectTable()
@@ -139,33 +163,34 @@ def sl_com_rot() -> dict:
 
 @mcp.tool(annotations=WO)
 def sl_com_bind_running(confirm: bool = False) -> dict:
-    """Bind to the running logged-in SelectLine client (the add-in's approach).
-    Requires the SelectLine client open and logged in. Read-only; confirm only to
-    acknowledge it changes the server's session."""
+    """Bind a running logged-in SelectLine COM object (the add-in's approach).
+    Read-only; confirm acknowledges it changes the server's session."""
     if not confirm:
         return {"refused": True, "reason": "pass confirm=true to bind to the running client"}
-    app = _bind_running()
-    return {"bound": True, "state": _state(app)}
+    return {"bound": True, "state": _state(_bind_running())}
 
 
 @mcp.tool(annotations=WO)
-def sl_com_login(mandant: str, benutzer: str, password: str, confirm: bool = False) -> dict:
-    """Login a spawned XFakt instance (Login(Mandant,Passwort)). Requires confirm=true."""
+def sl_com_login(mandant: str, password: str, confirm: bool = False) -> dict:
+    """Login a spawned XFakt instance via Login(Mandant, Passwort). Requires confirm=true.
+    Needs a SelectLine CLIENT user - the read-only MobileApi licence cannot authenticate."""
     if not confirm:
         return {"refused": True, "reason": "write/credential op; pass confirm=true",
-                "target": {"mandant": mandant, "benutzer": benutzer}}
+                "target": {"mandant": mandant}}
     import win32com.client as wc
 
     app = wc.Dispatch("XFakt.App")
-    app.Login(mandant, password)
+    ok = app.Login(mandant, password)
     global _app
     _app = app
-    return {"logged_in": _safe_ready(app), "state": _state(app)}
+    return {"logged_in": bool(ok), "state": _state(app)}
 
 
 @mcp.tool(annotations=RO)
 def sl_com_find_address(email: str) -> dict:
-    """Find an address by e-mail (read-only): AdressID/BK/Name."""
+    """Find an address by e-mail (read-only). Note: many SelectLine addresses have
+    EMail NULL (e.g. Sauter Building Control ADRESS_ID 126), so prefer
+    sl_com_address_by_id."""
     adr = _app_instance().SucheAdresse(email)
     return {"found": adr is not None, "address": _addr(adr) if adr else None}
 
@@ -193,7 +218,7 @@ def sl_com_journal_list() -> dict:
 def sl_com_create_email_journal(adress_id: int, email: str, betreff: str,
                                 richtung: int = 1, confirm: bool = False) -> dict:
     """Create a journal (Kontakt) on an EXISTING address from an e-mail:
-    EMailKontaktAnlegen(IdAdresse, EMailAdresse, Betreff, Richtung); journal text
+    EMailKontaktAnlegen(IdAdresse, EMailAdresse, Betreff, Richtung); the journal text
     is the e-mail body. richtung 1=incoming, 2=outgoing. Requires confirm=true."""
     if not confirm:
         return {"refused": True, "reason": "write not confirmed; pass confirm=true",
@@ -208,7 +233,8 @@ def sl_com_create_kontakt(haupt_blob_key: str, haupt_nummer: str, adress_id: int
     """Create a journal via KontaktadresseAnlegen(HauptBlobKey, HauptNummer,
     AdressID, FeldListe). fields_json keys: Betreff, Text, Richtung, KontaktArtId,
     KontaktStatusId, KontaktDatum, IsPrivateContact, Label.
-    KontaktArtId: 1=Vermerk, 2/3=Telefonat, 4=Termin. Requires confirm=true."""
+    Kontaktart ids (CRM_KONTAKTARTEN): 1=Vermerk, 2/3=Telefonat, 4=Termin.
+    Requires confirm=true."""
     if not confirm:
         return {"refused": True, "reason": "write not confirmed; pass confirm=true",
                 "target": {"haupt_blob_key": haupt_blob_key, "haupt_nummer": haupt_nummer,
