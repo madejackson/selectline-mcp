@@ -1,29 +1,29 @@
 r"""SelectLine XFakt COM server - creates journals (Kontakte) on existing addresses.
 
 Runs on nb03 only (device MCP). Reverse-engineered from the SelectLine Outlook
-add-in (Interop.XFakt.dll, registered ProgID XFakt.App -> LocalServer32
-C:\Program Files (x86)\SelectLineSQL\AuftragCHSQL.exe).
+add-in: Interop.XFakt.dll, ProgID XFakt.App -> CLSID {2D5F94E3-E945-11D3-939F-0080C8FA308C}
+-> LocalServer32 C:\Program Files (x86)\SelectLineSQL\AuftragCHSQL.exe.
 
-Sequence the add-in uses:
-  app = Dispatch("XFakt.App")          # spawns its own AuftraagCHSQL instance
-  app.Login(Name, Passwort)            # client credentials, NOT the MobileApi user
+Sequence:
+  app = Dispatch("XFakt.App")   # spawns its own AuftragCHSQL instance (no ROT)
+  app.Login(Name, Passwort)     # SelectLine CLIENT user, not the MobileApi user
   app.LoginReady() -> True ; app.Mandant() -> tenant
   adr = app.SucheAdresseUeberId(AdressID) / app.SucheAdresse(email)
-  app.EMailKontaktAnlegen(IdAdresse, EMailAdresse, Betreff, Richtung, KontaktArtId,
-                         KontaktStatusId, KontaktText)          # journal on address
+  app.EMailKontaktAnlegen(IdAdresse, EMailAdresse, Betreff, Richtung,
+                          KontaktArtId, KontaktStatusId, KontaktText)
   app.KontaktadresseAnlegen(HauptBlobKey, HauptNummer, AdressID, FieldList)
-  app.KontaktStatusListe()                                        # journal list
+  app.KontaktStatusListe()
 
 Write tools require confirm=true; without it nothing is sent.
-Credentials come from secrets.env keys SL_COM_USER / SL_COM_PASSWORD.
+Credentials: secrets.env keys SL_COM_USER / SL_COM_PASSWORD.
 """
 from __future__ import annotations
 
 import json
 import os
-import sys
 
-from mcp.server.fastmcp import FastMCP, ToolAnnotations
+from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
 ALLOWED = {"Betreff", "Text", "Richtung", "KontaktArtId", "KontaktStatusId",
            "KontaktDatum", "IsPrivateContact", "Label", "StatusId"}
@@ -100,23 +100,21 @@ def sl_com_journal_list() -> dict:
     app = _app_instance()
     kl = app.KontaktStatusListe()
     mem = [m for m in dir(kl) if not m.startswith("_")]
-    count = None
     try:
         count = kl.Count
     except Exception:
-        pass
+        count = None
     return {"type": type(kl).__name__, "count": count, "members": mem[:25]}
 
 
 @mcp.tool(annotations=WO)
-def sl_com_create_email_journal(adress_id: int, email: str, betreff: str,
-                                text: str, richtung: int = 1,
-                                kontakt_art_id: int = 1, kontakt_status_id: int = 1,
-                                confirm: bool = False) -> dict:
+def sl_com_create_email_journal(adress_id: int, email: str, betreff: str, text: str,
+                                richtung: int = 1, kontakt_art_id: int = 1,
+                                kontakt_status_id: int = 1, confirm: bool = False) -> dict:
     """Create a journal (Kontakt) on an EXISTING address via XFakt COM.
 
-    adress_id/email/betreff/text are required; richtung 1=incoming/2=outgoing;
-    kontakt_art_id from CRM_KONTAKTARTEN; kontakt_status_id from statuses.
+    adress_id/email/betreff/text required; richtung 1=incoming/2=outgoing;
+    kontakt_art_id from CRM_KONTAKTARTEN, kontakt_status_id from CRM_KONTAKTSTATUS.
     Requires confirm=true; without it nothing is written.
     """
     if not confirm:
