@@ -1,0 +1,12 @@
+$ErrorActionPreference = 'Continue'
+$dll = 'C:\Program Files (x86)\SelectLine\OutlookAddInAuftragCRM\Interop.XFakt.dll'
+$a = [Reflection.Assembly]::LoadFile($dll)
+$types = $a.GetTypes()
+"TYPES=" + (($types | ForEach-Object { $_.Name }) -join ' ')
+$members = $types | ForEach-Object { $_.GetMembers() } | ForEach-Object { $_.Name }
+"JOURNAL=" + (($members | Where-Object { $_ -match 'Journal|Notiz|Kontakt' } | Sort-Object -Unique) -join ',')
+"ADDRESS=" + (($members | Where-Object { $_ -match 'Adress|Adresse' } | Sort-Object -Unique) -join ',')
+$app = $types | Where-Object { $_.Name -eq 'App' }
+if ($app) { "APP=" + (($app.GetMembers() | ForEach-Object { $_.Name } | Sort-Object -Unique) -join ',') }
+$al = $types | Where-Object { $_.Name -match 'AdressList' }
+if ($al) { "ADRESSLIST=" + (($al[0].GetMembers() | ForEach-Object { $_.Name } | Sort-Object -Unique) -join ',') }
