@@ -1,21 +1,16 @@
-r"""SelectLine XFakt COM server - creates journals (Kontakte) on existing addresses.
+r"""SelectLine XFakt COM server - journals (Kontakte) on EXISTING addresses.
 
-Runs on nb03 only (device MCP). Reverse-engineered from the SelectLine Outlook
-add-in: Interop.XFakt.dll, ProgID XFakt.App -> CLSID {2D5F94E3-E945-11D3-939F-0080C8FA308C}
--> LocalServer32 C:\Program Files (x86)\SelectLineSQL\AuftragCHSQL.exe.
+nb03 only. Reverse-engineered from the SelectLine Outlook add-in:
+ProgID XFakt.App -> CLSID {2D5F94E3-E945-11D3-939F-0080C8FA308C}
+LocalServer32 = C:\Program Files (x86)\SelectLineSQL\AuftragCHSQL.exe.
 
-Sequence:
-  app = Dispatch("XFakt.App")   # spawns its own AuftragCHSQL instance (no ROT)
-  app.Login(Name, Passwort)     # SelectLine CLIENT user, not the MobileApi user
-  app.LoginReady() -> True ; app.Mandant() -> tenant
-  adr = app.SucheAdresseUeberId(AdressID) / app.SucheAdresse(email)
-  app.EMailKontaktAnlegen(IdAdresse, EMailAdresse, Betreff, Richtung,
-                          KontaktArtId, KontaktStatusId, KontaktText)
-  app.KontaktadresseAnlegen(HauptBlobKey, HauptNummer, AdressID, FieldList)
-  app.KontaktStatusListe()
+Sequence: Dispatch("XFakt.App") -> Login(Name,Passwort) [client user, NOT the
+MobileApi user] -> LoginReady()/Mandant() -> SucheAdresse(email) /
+SucheAdresseUeberId(AdressID) -> EMailKontaktAnlegen(IdAdresse, EMailAdresse,
+Betreff, Richtung) (text = e-mail body) / KontaktadresseAnlegen(HauptBlobKey,
+HauptNummer, AdressID, FeldListe).
 
-Write tools require confirm=true; without it nothing is sent.
-Credentials: secrets.env keys SL_COM_USER / SL_COM_PASSWORD.
+Writes require confirm=true. Credentials: secrets.env SL_COM_USER/SL_COM_PASSWORD.
 """
 from __future__ import annotations
 
@@ -25,9 +20,9 @@ import os
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
-ALLOWED = {"Betreff", "Text", "Richtung", "KontaktArtId", "KontaktStatusId",
-           "KontaktDatum", "IsPrivateContact", "Label", "StatusId"}
 _app = None
+ALLOWED = {"Betreff", "Text", "Richtung", "KontaktArtId", "KontaktStatusId",
+           "KontaktDatum", "IsPrivateContact", "Label"}
 
 
 def _secrets() -> dict:
@@ -45,20 +40,39 @@ def _app_instance():
     global _app
     if _app is not None:
         return _app
-    import win32com.client as wc  # device-only dependency
+    import win32com.client as wc
 
     s = _secrets()
     app = wc.Dispatch("XFakt.App")
     app.Login(s["SL_COM_USER"], s["SL_COM_PASSWORD"])
     if not app.LoginReady():
-        raise RuntimeError("XFakt.App login did not complete (LoginReady=False)")
+        raise RuntimeError("XFakt.App login incomplete (LoginReady=False)")
     _app = app
     return _app
 
 
-def _addr_fields(adr) -> dict:
+def _feldliste(app):
+    """Build a FeldListe via whatever factory XFakt exposes."""
+    import win32com.client as wc
+
+    for meth in ("CreateFeldListe", "CreateOleFeldListe", "NeueFeldListe"):
+        fn = getattr(app, meth, None)
+        if fn is not None:
+            try:
+                return fn()
+            except Exception:
+                continue
+    for progid in ("XFakt.FeldListe", "XFakt.FieldList"):
+        try:
+            return wc.Dispatch(progid)
+        except Exception:
+            continue
+    raise RuntimeError("no FeldListe factory found on XFakt.App")
+
+
+def _addr(adr) -> dict:
     out = {}
-    for name in ("AdressID", "AdressBK", "Name", "EMailAdresse", "EMailAdresse2"):
+    for name in ("AdressID", "AdressBK", "Name", "EMailAdresse"):
         try:
             out[name] = getattr(adr, name)
         except Exception:
@@ -73,56 +87,50 @@ WO = ToolAnnotations(readOnlyHint=False, openWorldHint=True, idempotentHint=Fals
 
 @mcp.tool(annotations=RO)
 def sl_com_status() -> dict:
-    """XFakt COM session state: tenant, readiness (read-only). Logs in on first call."""
+    """XFakt COM state: tenant + readiness (read-only, logs in on first call)."""
     app = _app_instance()
-    return {"login": "ok", "ready": bool(app.LoginReady()), "mandant": str(app.Mandant())}
+    return {"ready": bool(app.LoginReady()), "mandant": str(app.Mandant())}
 
 
 @mcp.tool(annotations=RO)
 def sl_com_find_address(email: str) -> dict:
-    """Look up an address by e-mail (read-only). Returns AdressID/BK/Name."""
-    app = _app_instance()
-    adr = app.SucheAdresse(email)
-    return {"found": adr is not None, "address": _addr_fields(adr) if adr else None}
+    """Find an address by e-mail (read-only): AdressID/BK/Name."""
+    adr = _app_instance().SucheAdresse(email)
+    return {"found": adr is not None, "address": _addr(adr) if adr else None}
 
 
 @mcp.tool(annotations=RO)
 def sl_com_address_by_id(adress_id: int) -> dict:
-    """Look up an address by AdressID (read-only)."""
-    app = _app_instance()
-    adr = app.SucheAdresseUeberId(adress_id)
-    return {"found": adr is not None, "address": _addr_fields(adr) if adr else None}
+    """Find an address by AdressID (read-only)."""
+    adr = _app_instance().SucheAdresseUeberId(adress_id)
+    return {"found": adr is not None, "address": _addr(adr) if adr else None}
 
 
 @mcp.tool(annotations=RO)
 def sl_com_journal_list() -> dict:
-    """Journal (Kontakt) status list (read-only)."""
-    app = _app_instance()
-    kl = app.KontaktStatusListe()
-    mem = [m for m in dir(kl) if not m.startswith("_")]
+    """Kontakt status list (read-only)."""
+    kl = _app_instance().KontaktStatusListe()
     try:
         count = kl.Count
     except Exception:
         count = None
-    return {"type": type(kl).__name__, "count": count, "members": mem[:25]}
+    return {"type": type(kl).__name__, "count": count,
+            "members": [m for m in dir(kl) if not m.startswith("_")][:25]}
 
 
 @mcp.tool(annotations=WO)
-def sl_com_create_email_journal(adress_id: int, email: str, betreff: str, text: str,
-                                richtung: int = 1, kontakt_art_id: int = 1,
-                                kontakt_status_id: int = 1, confirm: bool = False) -> dict:
-    """Create a journal (Kontakt) on an EXISTING address via XFakt COM.
+def sl_com_create_email_journal(adress_id: int, email: str, betreff: str,
+                                richtung: int = 1, confirm: bool = False) -> dict:
+    """Create a journal (Kontakt) on an EXISTING address from an e-mail.
 
-    adress_id/email/betreff/text required; richtung 1=incoming/2=outgoing;
-    kontakt_art_id from CRM_KONTAKTARTEN, kontakt_status_id from CRM_KONTAKTSTATUS.
+    EMailKontaktAnlegen(IdAdresse, EMailAdresse, Betreff, Richtung) - the journal
+    text is the e-mail body. richtung 1=incoming, 2=outgoing.
     Requires confirm=true; without it nothing is written.
     """
     if not confirm:
         return {"refused": True, "reason": "write not confirmed; pass confirm=true",
                 "target": {"adress_id": adress_id, "email": email, "betreff": betreff}}
-    app = _app_instance()
-    app.EMailKontaktAnlegen(adress_id, email, betreff, richtung,
-                            kontakt_art_id, kontakt_status_id, text)
+    _app_instance().EMailKontaktAnlegen(adress_id, email, betreff, richtung)
     return {"created": True, "adress_id": adress_id, "betreff": betreff}
 
 
@@ -130,8 +138,9 @@ def sl_com_create_email_journal(adress_id: int, email: str, betreff: str, text: 
 def sl_com_create_kontakt(haupt_blob_key: str, haupt_nummer: str, adress_id: int,
                           fields_json: str, confirm: bool = False) -> dict:
     """Create a journal via KontaktadresseAnlegen(HauptBlobKey, HauptNummer,
-    AdressID, FieldList). fields_json keys: Betreff, Text, Richtung, KontaktArtId,
-    KontaktStatusId, KontaktDatum, IsPrivateContact, Label, StatusId.
+    AdressID, FeldListe). fields_json keys: Betreff, Text, Richtung, KontaktArtId,
+    KontaktStatusId, KontaktDatum, IsPrivateContact, Label.
+    KontaktArtId: 1=Vermerk, 2/3=Telefonat, 4=Termin.
     Requires confirm=true; without it nothing is written.
     """
     if not confirm:
@@ -147,14 +156,21 @@ def sl_com_create_kontakt(haupt_blob_key: str, haupt_nummer: str, adress_id: int
     bad = [k for k in fields if k not in ALLOWED]
     if bad:
         raise ValueError(f"unsupported field(s) {bad}; allowed {sorted(ALLOWED)}")
-    import win32com.client as wc
-
     app = _app_instance()
-    fl = wc.Dispatch("XFakt.FeldListe")
+    fl = _feldliste(app)
+    added = []
     for k, v in fields.items():
-        fl.AddFeld(k, v)
+        for meth in ("AddFeld", "Add", "AddField"):
+            fn = getattr(fl, meth, None)
+            if fn is not None:
+                try:
+                    fn(k, v)
+                    added.append(f"{meth}({k})")
+                    break
+                except Exception:
+                    continue
     app.KontaktadresseAnlegen(haupt_blob_key, haupt_nummer, adress_id, fl)
-    return {"created": True, "adress_id": adress_id, "fields": fields}
+    return {"created": True, "adress_id": adress_id, "added": added, "fields": fields}
 
 
 if __name__ == "__main__":
