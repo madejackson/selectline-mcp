@@ -1,0 +1,532 @@
+"""SelectLine Outlook add-in, multi-tenant via one COM instance per tenant.
+
+Mirrors the official SelectLine Outlook add-in: the ribbon button writes the
+selected mail(s) as a Kontaktjournal onto the CRM address resolved from the
+sender's e-mail, through the SelectLine COM connector (XFakt.App).
+
+Multi-tenant design (no tenant switching in COM - the typelib exposes only
+Mandant/Benutzer/ApplicationReady/LoginReady):
+  * one XFakt.App COM instance per tenant, each logged in separately
+  * the mailbox an e-mail was received in selects the tenant
+    (sl_addin_tenant.json: @asera.ch -> ASERA, @thermokon.ch -> TK)
+  * the add-in keeps both instances alive inside the Outlook process and
+    writes each mail through the instance whose Mandant() matches
+
+If an instance cannot reach its tenant, the mail is skipped with an explicit
+reason - journaling into the wrong tenant would corrupt CRM data.
+
+  python sl_outlook_addin.py --config      # write sl_addin_tenant.json
+  python sl_outlook_addin.py --probe       # show both instances + tenant
+  python sl_outlook_addin.py --register    # register COM + Outlook add-in key
+  python sl_outlook_addin.py --unregister
+
+Register with the Python bitness that matches Outlook.
+"""
+import datetime as dt
+import json
+import os
+import sys
+import time
+
+import pythoncom
+import win32com.client as wc
+
+PROGID = "SelectLine.JournalAddin"
+CLSID = "{D6E3B7C4-52A8-4E46-9C1E-7A55B7D34B0A}"
+DESC = "SelectLine Kontaktjournal (multi-tenant)"
+
+IID_IDTExtensibility2 = "{0C6EF240-30E5-11D1-AD27-00C04FB8AC8B}"
+IID_IRibbonExtensibility = "{000C0064-0000-0000-C000-000000000046}"
+
+ADDIN_KEY = r"Software\Microsoft\Office\Outlook\Addins\%s" % PROGID
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(HERE, "sl_addin_tenant.json")
+SECRETS_PATH = os.path.join(HERE, "secrets.env")
+
+DEFAULT_CONFIG = {
+    "tenants": {"asera.ch": "ASERA", "thermokon.ch": "TK"},
+    "default_tenant": "TK",
+    "tenant_login": {
+        "ASERA": {"user_env": "ASERA_USER", "password_env": "ASERA_PASSWORD",
+                  "fallback_user_env": "SL_USER", "fallback_password_env": "SL_PASSWORD"},
+        "TK": {"user_env": "TK_USER", "password_env": "TK_PASSWORD",
+               "fallback_user_env": "SL_USER", "fallback_password_env": "SL_PASSWORD"},
+    },
+    "ready_timeout_s": 20,
+    "id_status": 2,            # 0-based index in KontaktStatusListe -> 'aufgenommen'
+    "richtung_in": "E",        # E-Mail Kontaktart Eingang
+    "richtung_out": "A",       # Ausgang
+    "save_msg": True,          # save the .msg and hand its path to SelectLine (Pfad)
+    "msg_dir": os.path.join(os.environ.get("LOCALAPPDATA", HERE), "SelectLineJournal"),
+    "privat_kontakt": 0,
+    "confirm": True,           # ask before every write
+}
+
+RIBBON_XML = """<?xml version="1.0"?>
+<customUI xmlns="http://schemas.microsoft.com/office/2009/06/customui" onLoad="OnRibbonLoad">
+  <tabs>
+    <tab id="slTab" label="SelectLine">
+      <group id="slGroup" label="Kontaktjournal">
+        <button id="slJournal" label="Als Journal ablegen" size="large"
+                onAction="OnJournal" getEnabled="GetEnabled"/>
+        <button id="slInstances" label="Instanzen starten" size="large"
+                onAction="OnStartInstances" getEnabled="GetEnabled"/>
+        <button id="slStatus" label="Mandant / Status" size="large" onAction="OnStatus"/>
+      </group>
+    </tab>
+  </tabs>
+</customUI>"""
+
+# tenant -> live XFakt.App instance (kept alive for the Outlook session)
+INSTANCES: dict = {}
+
+
+def _cfg() -> dict:
+    cfg = dict(DEFAULT_CONFIG)
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as fh:
+            cfg.update(json.load(fh))
+    except Exception:
+        pass
+    return cfg
+
+
+def _secrets() -> dict:
+    out = {}
+    try:
+        with open(SECRETS_PATH, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                out[k.strip()] = v.strip().strip('"').strip("'")
+    except Exception:
+        pass
+    for k, v in os.environ.items():
+        out.setdefault(k, v)
+    return out
+
+
+def _msg(title: str, text: str, yes: bool = False) -> bool:
+    import win32gui
+    MB_OK, MB_OKCANCEL, MB_TOPMOST, MB_ICONINFO, MB_ICONWARNING = 0, 2, 0x40000, 0x40, 0x30
+    flags = (MB_OKCANCEL if yes else MB_OK) | MB_TOPMOST | (MB_ICONWARNING if yes else MB_ICONINFO)
+    return win32gui.MessageBox(0, text[:2500], title, flags) == 6
+
+
+def _safe(app, name):
+    try:
+        return getattr(app, name)()
+    except Exception:
+        return None
+
+
+PR_SMTP_ADDRESS = "http://schemas.microsoft.com/mapi/proptag/0x39FE001E"
+PR_SENDER_SMTP = "http://schemas.microsoft.com/mapi/proptag/0x0E28001E"
+PR_STORE_ENTRYID = "http://schemas.microsoft.com/mapi/proptag/0x0FFA0102"
+
+
+def _smtp_of(recipient) -> str:
+    try:
+        v = recipient.PropertyAccessor.GetProperty(PR_SMTP_ADDRESS)
+        if v:
+            return str(v).strip()
+    except Exception:
+        pass
+    try:
+        return str(recipient.AddressEntry.Address or "").strip()
+    except Exception:
+        return ""
+
+
+def _account_domains(mail) -> dict:
+    """Set of configured account SMTP addresses (lowercase)."""
+    out = {}
+    try:
+        for a in mail.Application.Session.Accounts:
+            addr = str(a.SmtpAddress or "").strip().lower()
+            if addr:
+                out[addr] = addr
+    except Exception:
+        pass
+    return out
+
+
+def _store_smtp(mail) -> str:
+    """SMTP address of the store the mail physically lives in, if resolvable."""
+    try:
+        entry = mail.PropertyAccessor.GetProperty(PR_STORE_ENTRYID)
+        store = mail.Application.Session.GetStoreFromEntryID(entry)
+        try:
+            addr = str(store.ExchangeAccount.SmtpAddress or "")
+        except Exception:
+            addr = ""
+        if not addr:
+            addr = str(store.DisplayName or "")
+        return addr.strip().lower()
+    except Exception:
+        return ""
+
+
+def _folder_root_name(obj) -> str:
+    """Name of the store root folder an item lives in (its SMTP address)."""
+    def _parent(f):
+        try:
+            return f.GetParent()
+        except Exception:
+            try:
+                return f.Parent
+            except Exception:
+                return None
+
+    folder = None
+    for getter in ("Folder", "Parent"):
+        try:
+            folder = getattr(obj, getter)
+            if folder is not None:
+                break
+        except Exception:
+            folder = None
+    seen = 0
+    while folder is not None and seen < 40:
+        parent = _parent(folder)
+        if parent is None:
+            try:
+                return str(folder.Name).strip()
+            except Exception:
+                return ""
+        if _parent(parent) is None:
+            # parent is the MAPI root ('Outlook'); folder is the store root.
+            try:
+                return str(folder.Name).strip()
+            except Exception:
+                return ""
+        folder = parent
+        seen += 1
+    return ""
+
+
+def _mailbox_domain(mail) -> str:
+    """Domain of the mailbox this mail arrived in.
+
+    Order: item's store root folder (its name is the SMTP address), a recipient
+    that is an own account, the store entry id, then any configured account.
+    """
+    accounts = _account_domains(mail)
+    root = _folder_root_name(mail)
+    if "@" in root:
+        low = root.lower()
+        if not accounts or low in accounts:
+            return low.split("@")[-1]
+    try:
+        for i in range(1, mail.Recipients.Count + 1):
+            r = _smtp_of(mail.Recipients.Item(i)).lower()
+            if r in accounts:
+                return r.split("@")[-1]
+    except Exception:
+        pass
+    addr = _store_smtp(mail)
+    if addr and "@" in addr:
+        return addr.split("@")[-1]
+    for a in accounts.values():
+        if "@" in a:
+            return a.split("@")[-1]
+    return ""
+
+
+def _tenant_for(domain: str, cfg: dict) -> str:
+    return cfg["tenants"].get((domain or "").lower(), cfg["default_tenant"])
+
+
+def _is_incoming(mail) -> bool:
+    accounts = _account_domains(mail)
+    try:
+        for i in range(1, mail.Recipients.Count + 1):
+            if _smtp_of(mail.Recipients.Item(i)).lower() in accounts:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _utc_naive(local_dt: dt.datetime) -> dt.datetime:
+    """COM dates are naive local time; SelectLine stores journal Datum as UTC."""
+    try:
+        offset = dt.datetime.now().astimezone().utcoffset() or dt.timedelta(0)
+    except Exception:
+        offset = dt.timedelta(0)
+    return local_dt - offset
+
+
+def _save_msg(mail, cfg) -> str:
+    try:
+        d = os.path.join(cfg["msg_dir"], dt.datetime.now().strftime("%Y-%m"))
+        os.makedirs(d, exist_ok=True)
+        safe = "".join(c for c in str(mail.Subject)[:60] if c.isalnum() or c in "-_ ").strip()
+        path = os.path.join(d, "%s-%s.msg" % (dt.datetime.now().strftime("%Y%m%d"), safe))
+        mail.SaveAs(path, 9)  # olMSG
+        return path
+    except Exception:
+        return ""
+
+
+def _find_address(app, email: str, name: str):
+    """CRM address id via SucheAdresse, sender e-mail first then display name."""
+    for needle in (email, name):
+        if not needle:
+            continue
+        try:
+            lst = app.SucheAdresse(needle)
+            ids = [lst.AdressID(i) for i in range(lst.Count)]
+            if ids:
+                return int(ids[0]), needle
+        except Exception:
+            continue
+    return None, None
+
+
+# ---- instances: one XFakt.App per tenant -----------------------------------
+def _login_credentials(cfg: dict, want: str, sec: dict):
+    spec = cfg["tenant_login"].get(want.upper(), {})
+    user = sec.get(spec.get("user_env", "")) or sec.get(spec.get("fallback_user_env", ""))
+    pw = sec.get(spec.get("password_env", "")) or sec.get(
+        spec.get("fallback_password_env", ""))
+    return user, pw
+
+
+def _spawn(want: str, cfg: dict):
+    """Activate a fresh XFakt.App, wait for ready, log in, verify Mandant.
+
+    Returns (app, error). Each COM activation spawns its own AuftragsCHSQL
+    process, so two tenants = two live instances.
+    """
+    sec = _secrets()
+    try:
+        app = wc.Dispatch("XFakt.App")
+    except Exception as e:
+        return None, "Dispatch XFakt.App fehlgeschlagen: %s" % str(e)[:160]
+    deadline = time.time() + cfg["ready_timeout_s"]
+    ready = False
+    while time.time() < deadline:
+        if _safe(app, "ApplicationReady"):
+            ready = True
+            break
+        time.sleep(1.5)
+    if not ready:
+        return None, ("SelectLine-Client nicht bereit innerhalb %ds - Client "
+                      "(Mandant %s) starten" % (cfg["ready_timeout_s"], want))
+    user, pw = _login_credentials(cfg, want, sec)
+    if not user:
+        return None, "Keine Zugangsdaten für Mandant %s (secrets.env)" % want
+    forms = [(user, pw), ("%s\\%s" % (want, user), pw), (user.lower(), pw)]
+    for args in forms:
+        try:
+            ok = app.Login(*args)
+        except Exception:
+            ok = False
+        if ok and str(_safe(app, "Mandant") or "").upper() == want.upper():
+            return app, None
+        if str(_safe(app, "Mandant") or "").upper() == want.upper():
+            return app, None
+    got = str(_safe(app, "Mandant") or "?")
+    return None, ("Login für Mandant %s fehlgeschlagen (Client zeigt %s). "
+                  "Instanz für %s im Client manuell einloggen." % (want, got, want))
+
+
+def _instance_for(want: str, cfg: dict):
+    """Live instance whose Mandant() == want, spawning one if needed."""
+    want = want.upper()
+    app = INSTANCES.get(want)
+    if app is not None and _safe(app, "ApplicationReady") \
+            and str(_safe(app, "Mandant") or "").upper() == want:
+        return app, None
+    INSTANCES.pop(want, None)
+    app, err = _spawn(want, cfg)
+    if app is not None:
+        INSTANCES[want] = app
+        try:  # keep the COM object registered for the Outlook session
+            pythoncom.AddTypelibCache  # noqa: B018 (no-op touch, no side effects)
+        except Exception:
+            pass
+    return app, err
+
+
+def _status_lines(cfg: dict) -> str:
+    lines = []
+    for want in sorted(set(cfg["tenants"].values()) | {cfg["default_tenant"]}):
+        app = INSTANCES.get(want.upper())
+        if app is None:
+            lines.append("%s: keine Instanz" % want)
+        else:
+            lines.append("%s: Mandant=%s Benutzer=%s ready=%s" %
+                         (want, _safe(app, "Mandant"), _safe(app, "Benutzer"),
+                          _safe(app, "ApplicationReady")))
+    return "\n".join(lines)
+
+
+class SelectLineJournalAddin:
+    _reg_clsid_ = CLSID
+    _reg_progid_ = PROGID
+    _reg_desc_ = DESC
+    _com_interfaces_ = [pythoncom.IID_IDispatch, IID_IDTExtensibility2,
+                        IID_IRibbonExtensibility]
+    _public_methods_ = ["OnConnection", "OnDisconnection", "OnStartupComplete",
+                        "OnAddInsUpdate", "OnShutdown", "GetCustomUI", "OnRibbonLoad",
+                        "OnJournal", "OnStatus", "OnStartInstances", "GetEnabled"]
+
+    def __init__(self):
+        self.application = None
+        self.ribbon = None
+
+    # ---- IDTExtensibility2 -------------------------------------------------
+    def OnConnection(self, application, connectMode, addinInst, custom):
+        self.application = application
+
+    def OnDisconnection(self, removeMode, disconnectSummary):
+        self.application = None
+        INSTANCES.clear()
+
+    def OnStartupComplete(self, custom):
+        pass
+
+    def OnAddInsUpdate(self, custom):
+        pass
+
+    def OnShutdown(self):
+        pass
+
+    # ---- IRibbonExtensibility ---------------------------------------------
+    def GetCustomUI(self, resourceID):
+        return RIBBON_XML
+
+    def OnRibbonLoad(self, ribbon):
+        self.ribbon = ribbon
+
+    def GetEnabled(self, control):
+        return True
+
+    # ---- Ribbon actions ----------------------------------------------------
+    def OnStartInstances(self, control):
+        cfg = _cfg()
+        report = []
+        for want in sorted(set(cfg["tenants"].values())):
+            app, err = _instance_for(want, cfg)
+            report.append("%s: %s" % (want, err or "online (Benutzer %s)" %
+                                      _safe(app, "Benutzer")))
+        _msg("SelectLine Instanzen", "\n".join(report))
+
+    def OnStatus(self, control):
+        cfg = _cfg()
+        text = _status_lines(cfg) + "\n\nMailbox -> Mandant:\n" + \
+            "\n".join("@%s -> %s" % (d, t) for d, t in cfg["tenants"].items())
+        _msg("SelectLine", text)
+
+    def OnJournal(self, control):
+        cfg = _cfg()
+        try:
+            sel = list(self.application.ActiveExplorer().Selection)
+        except Exception as e:
+            _msg("SelectLine", "Keine Auswahl: %s" % str(e)[:200])
+            return
+        mails = [m for m in sel if m.Class == 43]
+        if not mails:
+            _msg("SelectLine", "Keine E-Mail ausgewählt.")
+            return
+        done, skipped = [], []
+        for mail in mails:
+            ok, line = self._journal_one(mail, cfg)
+            (done if ok else skipped).append(line)
+        text = "Abgelegt: %d\n%s" % (len(done), "\n".join(done[:15]))
+        if skipped:
+            text += "\n\nÜbersprungen: %d\n%s" % (len(skipped), "\n".join(skipped[:15]))
+        _msg("SelectLine Kontaktjournal", text)
+
+    def _journal_one(self, mail, cfg):
+        subject = str(mail.Subject or "")[:60]
+        sender, name = str(mail.SenderEmailAddress or ""), str(mail.SenderName or "")
+        try:
+            sender = str(mail.PropertyAccessor.GetProperty(PR_SENDER_SMTP)) or sender
+        except Exception:
+            pass
+        want = _tenant_for(_mailbox_domain(mail), cfg)
+        app, err = _instance_for(want, cfg)
+        if app is None:
+            return False, "%s: %s" % (subject, err)
+        adress_id, matched = _find_address(app, sender, name)
+        if adress_id is None:
+            return False, "%s: keine CRM-Adresse für %s (Mandant %s)" % (
+                subject, sender or name, want)
+        incoming = _is_incoming(mail)
+        richtung = cfg["richtung_in"] if incoming else cfg["richtung_out"]
+        stamp = mail.ReceivedTime if incoming else mail.SentOn
+        datum = _utc_naive(stamp)
+        body = str(mail.Body or "")[:8000]
+        pfad = _save_msg(mail, cfg) if cfg["save_msg"] else ""
+        if cfg["confirm"]:
+            if not _msg("Journal anlegen",
+                        "Mandant: %s\nCRM-Adresse: %s (via %s)\nBetreff: %s\nRichtung: %s\n"
+                        "Datum (UTC): %s\nDatei: %s\n\nAblegen?"
+                        % (want, adress_id, matched, subject, richtung,
+                           datum.strftime("%Y-%m-%d %H:%M"), pfad or "-"), yes=True):
+                return False, "%s: abgebrochen" % subject
+        try:
+            guid = app.EMailKontaktAnlegen(int(adress_id), sender, str(mail.Subject)[:160],
+                                           richtung, body, int(cfg["id_status"]),
+                                           int(cfg["privat_kontakt"]), pfad, datum, False)
+        except Exception as e:
+            return False, "%s: COM-Fehler %s" % (subject, str(e)[:160])
+        if not guid:
+            return False, "%s: EMailKontaktAnlegen ohne GUID" % subject
+        return True, "%s -> Adresse %s, Mandant %s, %s" % (subject, adress_id, want, guid)
+
+
+# ---- registration helpers --------------------------------------------------
+def _register_addin_key() -> None:
+    import win32api
+    import win32con
+    key = win32api.RegCreateKey(win32con.HKEY_CURRENT_USER, ADDIN_KEY)
+    try:
+        win32api.RegSetValueEx(key, "Load", 0, win32con.REG_DWORD, 3)
+        win32api.RegSetValueEx(key, "Enabled", 0, win32con.REG_DWORD, 1)
+        win32api.RegSetValueEx(key, "FriendlyName", 0, win32con.REG_SZ, DESC)
+        win32api.RegSetValueEx(key, "Description", 0, win32con.REG_SZ,
+                               "Legt E-Mails als Kontaktjournal im passenden Mandant ab.")
+    finally:
+        win32api.RegCloseKey(key)
+
+
+def _unregister_addin_key() -> None:
+    import win32api
+    import win32con
+    try:
+        win32api.RegDeleteKey(win32con.HKEY_CURRENT_USER, ADDIN_KEY)
+    except Exception:
+        pass
+
+
+if __name__ == "__main__":
+    if "--register" in sys.argv:
+        import win32com.server.register as reg
+        reg.UseCommandLine(SelectLineJournalAddin)
+        _register_addin_key()
+        print("registered %s (%s)" % (PROGID, CLSID))
+        print("restart Outlook to load the add-in")
+    elif "--unregister" in sys.argv:
+        import win32com.server.register as reg
+        reg.UseCommandLine(SelectLineJournalAddin, unregister=True)
+        _unregister_addin_key()
+        print("unregistered %s" % PROGID)
+    elif "--probe" in sys.argv:
+        cfg = _cfg()
+        for want in sorted(set(cfg["tenants"].values())):
+            app, err = _instance_for(want, cfg)
+            print("%s: %s" % (want, err or "ready, Benutzer=%s" % _safe(app, "Benutzer")))
+        print(_status_lines(cfg))
+    elif "--config" in sys.argv:
+        with open(CONFIG_PATH, "w", encoding="utf-8") as fh:
+            json.dump(_cfg(), fh, indent=2, ensure_ascii=False)
+        print("wrote", CONFIG_PATH)
+    else:
+        print(__doc__)
