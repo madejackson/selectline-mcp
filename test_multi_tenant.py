@@ -158,7 +158,8 @@ for m, expect in ((FakeMail("martin.raschle@asera.ch", "martin.raschle@asera.ch"
     m.Application = FakeOutlook(ACC)
     dom = A._mailbox_domain(m)
     check("mailbox %s -> %s" % (dom, expect), A._tenant_for(dom, CFG) == expect, dom)
-    check("store root name", A._folder_root_name(m).endswith(expect.lower() + ""))
+    check("store root name", A._folder_root_name(m).lower().endswith("@" + dom),
+          A._folder_root_name(m))
     check("incoming detected", A._is_incoming(m) is True)
 
     addin = A.SelectLineJournalAddin()
@@ -183,7 +184,9 @@ for m, expect in ((FakeMail("martin.raschle@asera.ch", "martin.raschle@asera.ch"
               w[8] == dt.datetime(2026, 12, 10, 9, 44, 0), str(w[8]))
         check("body passed", str(w[4]) == "hallo", str(w[4])[:20])
 
-    # only the other tenant live -> refuse, do not write into the wrong tenant
+    # only the other tenant live -> refuse, do not write into the wrong tenant.
+    # Stub _spawn: the offline suite must never activate the real XFakt.App.
+    A._spawn = lambda want, cfg: (None, "stub: no instance for %s" % want)
     A.INSTANCES.clear()
     tk2, asera2 = FakeApp("TK"), FakeApp("ASERA")
     A.INSTANCES["TK" if expect == "ASERA" else "ASERA"] = (tk2 if expect == "ASERA" else asera2)
