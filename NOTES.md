@@ -64,9 +64,30 @@ Live verification 2026-12-14 (client pid 16852, session TK):
   offline test_sl_tenants.py → 10/10 PASS
 
 Tools added: `sl_tenants_list`, `sl_active_mandant`, `sl_route_mail`,
-`sl_flush_spool`, `sl_discover_args`, `sl_start_client`. All existing tools take
-`mandant: str = ""` (empty = active client session for COM, default tenant for SQL).
-MCP process must be restarted for the new tools to appear.
+`sl_flush_spool`, `sl_ensure_mandant`, `sl_discover_args`, `sl_start_client`. All
+existing tools take `mandant: str = ""` (empty = active client session for COM,
+default tenant for SQL). MCP process must be restarted for the new tools to appear.
+
+## Auto-start of tenant clients (deployed 2026-12-14, repo ae2eeae)
+Vendor launch switch **verified**: `AuftragChSQL.exe M:<MANDANT>` (nb03 pid 40840
+ran `M:ASERA`); no argument = interactive login dialog, tenant unknown to us.
+`sl_tenants.running_clients()` reads pid + `M:` argument from Win32_Process.
+
+`_connect(mandant, take_over=False)` flow:
+  1. bind the tenant if it owns the session.
+  2. TenantNotActive → read the session's tenant via COM; spawn `M:<alias>` only
+     if the session is provably not the target (an argless client may already
+     serve it — never launch a duplicate), then retry the bind.
+  3. A foreign client owns the session → `take_over=True` closes those processes
+     (closes the user's ERP windows!) and binds the target. Without it the caller
+     spools. Ask the user before take_over.
+
+`Pool.plan_for(alias)` classifies clients: target / unknown (no `M:` arg, COM
+decides) / other. `ensure_launch()` is non-destructive (launch only);
+`ensure(confirm=True)` also closes foreign clients. Live nb03 check (TK session,
+ASERA client running): `sl_ensure_mandant('ASERA')` → `need_launch: False`,
+`com_bound: TK`, `unknown: [16852]`, hint "ask the user, then take_over=true" —
+no duplicate client spawned.
 
 Gotcha: `_state()` still reads `_login_ok`, so the patch keeps the
 `_app`/`_login_ok` module globals next to `CFG`/`_pool`.
