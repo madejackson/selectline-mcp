@@ -3,16 +3,17 @@
 The Outlook add-in journals an e-mail into the CRM of the Mandant whose client
 owns the COM session. Because one client process == one Mandant, mail for an
 inactive tenant is queued in that tenant's spool file. This daemon drains the
-spools: for every tenant with queued mail it ensures the tenant's client is
-running - starting it when absent (sl_tenants.launch, 'M:<alias>') - and
-replays the queue through COM EMailKontaktAnlegen.
+spools: for every tenant with queued mail it ensures that tenant's client is
+running - starting it when absent (sl_com_mcp._connect -> sl_tenants.ensure_launch,
+'AuftragChSQL.exe M:<alias>') - and replays the queue through COM
+EMailKontaktAnlegen.
 
 Tenants are served SEQUENTIALLY: the COM session is exclusive, so activating
-tenant B closes tenant A's client. A takeover outside the configured window is
+tenant B closes tenant A's client. Takeovers outside the configured window are
 skipped and logged; the queue stays intact.
 
-  py -3.12 journal_daemon.py --once            # one pass, preview (no writes)
-  py -3.12 journal_daemon.py --once --flush    # one pass, journal the queue
+  py -3.12 journal_daemon.py --once            # preview: report, never write
+  py -3.12 journal_daemon.py --once --flush    # journal the queued mail for real
   py -3.12 journal_daemon.py --loop            # run forever (autostart target)
 
 Configuration lives in tenants.json under "daemon" (DEFAULTS below).
@@ -130,11 +131,20 @@ def note_failure(failures: dict, cfg: dict, alias: str, reason: str,
         log("%s: cooling down %ds" % (alias, secs))
 
 
+def preview(sl_com, cfg: dict, alias: str, queued: int) -> None:
+    """Report what a flush would do. confirm=False returns before any COM call."""
+    try:
+        res = sl_com.sl_flush_spool(alias, confirm=False)
+        log("PREVIEW %s: queued=%s -> %s" % (alias, queued, res.get("hint", "")))
+    except Exception as exc:
+        log("PREVIEW %s: queued=%d, check failed: %s" % (alias, queued, str(exc)[:140]))
+
+
 def pass_once(sl_com, sl_tenants, cfg: dict, flush: bool, failures: dict) -> int:
     """One scheduling pass. Returns the number of journalled mails.
 
     Client startup is delegated to sl_com_mcp._connect -> sl_tenants.ensure_launch,
-    which starts 'AuftragChSQL.exe M:<alias>' when no client serves the tenant.
+    which launches 'AuftragChSQL.exe M:<alias>' when no client serves the tenant.
     """
     now = dt.datetime.now()
     states = tenant_states(sl_tenants, cfg)
@@ -152,18 +162,20 @@ def pass_once(sl_com, sl_tenants, cfg: dict, flush: bool, failures: dict) -> int
         cooldown_until = failures.get(alias, {}).get("until", 0)
         if cooldown_until and time.time() < cooldown_until:
             continue
-        if not state["queued"] and not flush:
-            log("%s: eager keep-warm, would launch client (dry run)" % alias)
-            continue
-        if not state["running"] and not flush:
-            log("%s: %d queued, no client running -> would launch (dry run)"
-                % (alias, state["queued"]))
+        take_over = auto and inside
+        clients = ", ".join("pid%s" % c.get("pid") for c in state["running"]) or "none"
+
+        if not flush:
+            log("PREVIEW %s: %d queued, client running=%s, launch needed=%s, "
+                "take_over=%s (window %s %s)"
+                % (alias, state["queued"], clients, not state["running"],
+                   take_over, window, "open" if inside else "closed"))
+            preview(sl_com, cfg, alias, state["queued"])
             continue
 
-        take_over = auto and inside
-        log("%s: %d queued, activating client (take_over=%s, window %s = %s)"
-            % (alias, state["queued"], take_over, window,
-               "open" if inside else "closed"))
+        log("%s: %d queued, client running=%s -> activating (take_over=%s, "
+            "window %s %s)" % (alias, state["queued"], clients, take_over, window,
+                               "open" if inside else "closed"))
         try:
             res = sl_com.sl_flush_spool(alias, confirm=True, take_over=take_over)
         except Exception as exc:
@@ -194,7 +206,8 @@ def pass_once(sl_com, sl_tenants, cfg: dict, flush: bool, failures: dict) -> int
 def main() -> int:
     ap = argparse.ArgumentParser(description="SelectLine journal spool daemon")
     ap.add_argument("--once", action="store_true", help="single pass then exit")
-    ap.add_argument("--flush", action="store_true", help="journal for real (default: preview)")
+    ap.add_argument("--flush", action="store_true",
+                    help="journal for real; without it nothing is written")
     ap.add_argument("--loop", action="store_true", help="run forever")
     ap.add_argument("--interval", type=int, default=None, help="seconds between passes")
     args = ap.parse_args()
