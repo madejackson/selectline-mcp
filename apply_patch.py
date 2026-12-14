@@ -230,7 +230,10 @@ RULES: list[tuple[str, str, int]] = [
      "_pool = sl_tenants.Pool(CFG, {})\n", 1),
     ("def _connect(timeout: int = 25):",
      "def _connect(mandant: str = \"\", timeout: int = 25):", 1),
-    ("app = _connect(", "app = _connect(mandant", 4),
+    ("app = _connect(", "app = _connect(mandant", 5),
+    ("                                  value_list: list[str], confirm: bool = False) -> dict:",
+     "                                  value_list: list[str], confirm: bool = False,\n"
+     "                                  mandant: str = \"\") -> dict:", 1),
     ("def sl_status() -> dict:", "def sl_status(mandant: str = \"\") -> dict:", 1),
     ("def sl_select(sql: str, limit: int = 200) -> dict:",
      "def sl_select(sql: str, limit: int = 200, mandant: str = \"\") -> dict:", 1),
