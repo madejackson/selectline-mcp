@@ -391,11 +391,16 @@ class Pool:
         """
         alias = resolve(self.cfg, alias)
         procs = running_clients()
+        # A client launched without M:<MANDANT> has an unknown tenant (picked in
+        # the login dialog); COM's Mandant() is the only authority for it.
         target = [p for p in procs if matches(self.cfg, alias, p["mandant_arg"])]
-        others = [p for p in procs if not matches(self.cfg, alias, p["mandant_arg"])]
+        unknown = [p for p in procs if not p["mandant_arg"]]
+        others = [p for p in procs
+                  if p["mandant_arg"] and not matches(self.cfg, alias, p["mandant_arg"])]
         return {"mandant": alias, "target_clients": target,
-                "other_clients": others,
-                "need_launch": not target, "need_kill": bool(others)}
+                "unknown_clients": unknown, "other_clients": others,
+                "need_launch": not target and not unknown,
+                "need_kill": bool(others) or bool(unknown)}
 
     def ensure_launch(self, alias: str, spawn_timeout: int = 40) -> dict:
         """Make sure a client process for `alias` exists (non-destructive).
@@ -421,14 +426,16 @@ class Pool:
         """
         alias = resolve(self.cfg, alias)
         plan = self.ensure_launch(alias, spawn_timeout)
-        if plan["other_clients"]:
+        foreign = plan["other_clients"] + plan["unknown_clients"]
+        if foreign:
             if not confirm:
                 raise TenantNotActive(
-                    alias, plan["other_clients"][0]["mandant_arg"],
-                    "clients of other tenants registered (pids %s); COM binds the "
+                    alias, plan["other_clients"][0]["mandant_arg"]
+                    if plan["other_clients"] else "unknown",
+                    "foreign client processes registered (pids %s); COM binds the "
                     "first one - call with confirm=true to close them"
-                    % [p["pid"] for p in plan["other_clients"]])
-            for p in plan["other_clients"]:
+                    % [p["pid"] for p in foreign])
+            for p in foreign:
                 kill_pid(p["pid"])
             time.sleep(2.0)
         self.forget()

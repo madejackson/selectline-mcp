@@ -132,12 +132,10 @@ def test_launch_defaults_to_M_switch():
 
 def test_plan_for():
     pool = T.Pool(CFG, {})
-    pool_cfg_running = [
-        {"pid": 1, "mandant_arg": "TK", "cmd": "x"},
-        {"pid": 2, "mandant_arg": "ASERA", "cmd": "x M:ASERA"},
-    ]
     saved = T.running_clients
-    T.running_clients = lambda *a, **k: list(pool_cfg_running)
+    T.running_clients = lambda *a, **k: [
+        {"pid": 1, "mandant_arg": "TK", "cmd": "x"},
+        {"pid": 2, "mandant_arg": "ASERA", "cmd": "x M:ASERA"}]
     try:
         plan = pool.plan_for("ASERA")
         assert plan["need_launch"] is False
@@ -148,6 +146,21 @@ def test_plan_for():
         T.running_clients = lambda *a, **k: []
         plan = pool.plan_for("ASERA")
         assert plan["need_launch"] is True and plan["need_kill"] is False
+    finally:
+        T.running_clients = saved
+
+
+def test_plan_for_argless_client_is_unknown():
+    """A client started without M:<MANDANT> has an unknown tenant (login dialog
+    picked it) - it must NOT trigger a duplicate launch; COM decides it."""
+    pool = T.Pool(CFG, {})
+    saved = T.running_clients
+    T.running_clients = lambda *a, **k: [{"pid": 1, "mandant_arg": "", "cmd": "x"}]
+    try:
+        plan = pool.plan_for("ASERA")
+        assert plan["need_launch"] is False          # no duplicate client
+        assert [p["pid"] for p in plan["unknown_clients"]] == [1]
+        assert plan["need_kill"] is True             # must take over to bind ASERA
     finally:
         T.running_clients = saved
 
