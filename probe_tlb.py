@@ -11,18 +11,27 @@ warnings.filterwarnings("ignore")
 import pythoncom
 import win32api
 import win32com.client
+import win32con
 from win32com.client import gencache
 
 PROGID = "SelectLineOutlookAddIn.IntegrationManager"
-HKCR = win32api.HKEY_CLASSES_ROOT
+HKCR = win32con.HKEY_CLASSES_ROOT
 
 
 def tlb_path():
     clsid = win32api.RegQueryValue(HKCR, f"{PROGID}\\CLSID")
     ver = win32api.RegQueryValue(HKCR, f"CLSID\\{clsid}\\Version") or ""
-    path = win32api.RegQueryValue(HKCR, f"CLSID\\{clsid}\\{ver}") if ver else None
+    path = None
+    if ver:
+        try:
+            path = win32api.RegQueryValue(HKCR, f"CLSID\\{clsid}\\{ver}")
+        except OSError:
+            path = None
     if not path:
-        path = win32api.RegQueryValue(HKCR, f"CLSID\\{clsid}\\InprocServer32")
+        try:
+            path = win32api.RegQueryValue(HKCR, f"CLSID\\{clsid}\\InprocServer32")
+        except OSError:
+            path = None
     return clsid, ver, path
 
 
@@ -31,6 +40,9 @@ def dump():
     print("CLSID:", clsid, "version:", ver, "tlb:", path)
     app = win32com.client.Dispatch(PROGID)
     print("Mandant:", app.Mandant())
+    if not path:
+        print("no type library path found")
+        return
     try:
         tlib = pythoncom.LoadTypeLib(path)
     except Exception as exc:
@@ -39,7 +51,10 @@ def dump():
     print("library:", tlib.GetName(), "types:", tlib.GetTypeCount())
     for i in range(tlib.GetTypeCount()):
         ti = tlib.GetTypeInfo(i)
-        name = ti.GetName()
+        try:
+            name = ti.GetName()
+        except Exception:
+            name = "?"
         try:
             kind = ti.GetTypeKind()
         except Exception:
