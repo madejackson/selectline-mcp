@@ -227,7 +227,8 @@ RULES: list[tuple[str, str, int]] = [
      "# Tenant model: one client process == one Mandant (see sl_tenants.py).\n"
      "# Tenants + mailbox -> tenant mapping live in tenants.json next to this file.\n"
      "CFG = sl_tenants.load()\n"
-     "_pool = sl_tenants.Pool(CFG, {})\n", 1),
+     "_pool = sl_tenants.Pool(CFG, {})\n"
+     "_app = None\n_login_ok = False\n", 1),
     ("def _connect(timeout: int = 25):",
      "def _connect(mandant: str = \"\", timeout: int = 25):", 1),
     ("app = _connect(", "app = _connect(mandant", 5),
