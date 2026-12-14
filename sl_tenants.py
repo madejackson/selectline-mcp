@@ -177,6 +177,33 @@ def spool_take(cfg: dict, tenant: str) -> list:
     return rows
 
 
+def running_clients(exe_name: str = CLIENT_EXE_NAME) -> list[dict]:
+    """Running client processes with the tenant they were launched for.
+
+    Evidence nb03 2026-12-14: the vendor launches a tenant client with the
+    argument `M:<MANDANT>` ('AuftragChSQL.exe M:ASERA'); a client launched
+    without it opens the login dialog and picks the tenant interactively.
+    """
+    out = subprocess.run(
+        ["powershell", "-NoProfile", "-Command",
+         'Get-CimInstance Win32_Process -Filter "Name=\'%s\'" | '
+         'ForEach-Object { "$($_.ProcessId)|$($_.CommandLine)" }' % exe_name],
+        capture_output=True, text=True).stdout
+    procs = []
+    for line in out.splitlines():
+        pid, _, cmd = line.partition("|")
+        cmd = cmd.strip()
+        if not cmd:
+            continue
+        want = ""
+        for tok in cmd.split()[1:]:
+            if tok.upper().startswith("M:"):
+                want = tok[2:]
+        procs.append({"pid": int(pid.strip() or 0), "mandant_arg": want,
+                      "cmd": cmd[:200]})
+    return procs
+
+
 def client_pids(exe_name: str = CLIENT_EXE_NAME) -> list[int]:
     out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq %s" % exe_name,
                           "/FO", "CSV", "/NH"],
@@ -194,37 +221,48 @@ def client_pids(exe_name: str = CLIENT_EXE_NAME) -> list[int]:
 
 def launch(cfg: dict, alias: str) -> dict:
     """Start a client for a tenant. Needs tenants.json launch_args; without them
-    the client opens its login dialog and the user picks the tenant."""
+    the client opens its login dialog and the user picks the tenant.
+
+    The vendor switch is `M:<MANDANT>` (verified nb03: the ASERA client runs as
+    'AuftragChSQL.exe M:ASERA'), so launch_args normally are ["M:<alias>"].
+    """
     alias = resolve(cfg, alias)
     spec = cfg["tenants"].get(alias) or {}
-    args = list(spec.get("launch_args") or [])
+    args = list(spec.get("launch_args") or ["M:%s" % alias])
     env = dict(os.environ)
     env.update(spec.get("env") or {})
-    if not args:
-        return {"started": False, "mandant": alias, "reason":
-                "no launch_args for mandant %s - start the client manually and "
-                "log into that tenant, then use sl_discover_args" % alias}
     subprocess.Popen([CLIENT_EXE] + args, cwd=os.path.dirname(CLIENT_EXE), env=env)
     return {"started": True, "mandant": alias, "args": args}
 
 
+def kill_pid(pid: int) -> bool:
+    out = subprocess.run(["taskkill", "/PID", str(int(pid)), "/F"],
+                         capture_output=True, text=True)
+    return out.returncode == 0
+
+
+def wait_for_client(alias: str, timeout: int = 40) -> dict:
+    """Poll until a client process with M:<alias> is running."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        for p in running_clients():
+            if p["mandant_arg"].upper() == alias.upper():
+                return p
+        time.sleep(1.5)
+    raise RuntimeError("no client process with M:%s appeared within %ds "
+                       "(login dialog blocked? license? network?)" % (alias, timeout))
+
+
 def discover_args(cfg: dict) -> dict:
-    """Command lines of running clients + candidate CLI switches (fill launch_args)."""
-    out = subprocess.run(
-        ["powershell", "-NoProfile", "-Command",
-         'Get-CimInstance Win32_Process -Filter "Name=\'AuftragChSQL.exe\'" | '
-         'ForEach-Object { "$($_.ProcessId)|$($_.CommandLine)" }'],
-        capture_output=True, text=True).stdout
-    running = []
-    for line in out.splitlines():
-        pid, _, cmd = line.partition("|")
-        cmd = cmd.strip()
-        if cmd:
-            running.append({"pid": pid.strip(),
-                            "args": cmd.split()[1:],
-                            "cmd": cmd[:200]})
-    return {"running": running, "client_pids": client_pids(),
-            "exe": CLIENT_EXE, "exists": os.path.exists(CLIENT_EXE)}
+    """Running clients with their `M:<MANDANT>` argument + the exe path.
+
+    The vendor switch was verified on nb03 (2026-12-14):
+    'AuftragChSQL.exe M:ASERA' starts the ASERA tenant client; without the
+    argument the client opens its login dialog.
+    """
+    return {"running": running_clients(cfg.get("exe_name", CLIENT_EXE_NAME)),
+            "exe": CLIENT_EXE, "exists": os.path.exists(CLIENT_EXE),
+            "launch_template": ["M:<ALIAS>"]}
 
 
 def _safe(app, name):
@@ -338,6 +376,63 @@ class Pool:
         self.login_ok[alias.upper()] = True
         self.failure.pop(alias, None)
         return app
+
+    def is_logged_in(self, app) -> bool:
+        """True when this session authenticated against its own tenant."""
+        tenant = (_str(app, "Mandant") or "").strip().upper()
+        return bool(self.login_ok.get(tenant))
+
+    def plan_for(self, alias: str) -> dict:
+        """What it takes to bind COM to `alias`, without doing anything.
+
+        COM activation binds the FIRST registered client, so binding the target
+        tenant means: its client runs (launch `M:<alias>` if not) and no other
+        tenant client is running (kill them if so).
+        """
+        alias = resolve(self.cfg, alias)
+        procs = running_clients()
+        target = [p for p in procs if matches(self.cfg, alias, p["mandant_arg"])]
+        others = [p for p in procs if not matches(self.cfg, alias, p["mandant_arg"])]
+        return {"mandant": alias, "target_clients": target,
+                "other_clients": others,
+                "need_launch": not target, "need_kill": bool(others)}
+
+    def ensure_launch(self, alias: str, spawn_timeout: int = 40) -> dict:
+        """Make sure a client process for `alias` exists (non-destructive).
+
+        Launching a client only adds a process - it never closes the user's UI,
+        so no confirmation is needed. If a foreign tenant is already registered
+        COM still binds that one; use ensure() to take over.
+        """
+        alias = resolve(self.cfg, alias)
+        plan = self.plan_for(alias)
+        if plan["need_launch"]:
+            launch(self.cfg, alias)
+            plan["launched"] = wait_for_client(alias, spawn_timeout)
+        plan["mandant"] = alias
+        return plan
+
+    def ensure(self, alias: str, confirm: bool = False, spawn_timeout: int = 40):
+        """COM session bound to `alias`, spawning clients as needed.
+
+        Auto-launches the tenant's client. Closing a foreign client closes the
+        user's ERP window - refused without confirm=true, because COM binds the
+        FIRST registered client and must end up bound to the target tenant.
+        """
+        alias = resolve(self.cfg, alias)
+        plan = self.ensure_launch(alias, spawn_timeout)
+        if plan["other_clients"]:
+            if not confirm:
+                raise TenantNotActive(
+                    alias, plan["other_clients"][0]["mandant_arg"],
+                    "clients of other tenants registered (pids %s); COM binds the "
+                    "first one - call with confirm=true to close them"
+                    % [p["pid"] for p in plan["other_clients"]])
+            for p in plan["other_clients"]:
+                kill_pid(p["pid"])
+            time.sleep(2.0)
+        self.forget()
+        return self.connect(alias)
 
     def state(self) -> dict:
         out = {"default": self.cfg.get("default"),

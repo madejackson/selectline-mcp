@@ -4,13 +4,17 @@
     py -3.12 apply_patch.py C:\\Code\\Selectline           # backup + patch + copy files
 
 Anchors are asserted against the ORIGINAL file; a drifted source aborts before
-writing. nb03 pulls these files from this repo - nothing is retyped by hand.
+writing. Files ship in repo madejackson/selectline-mcp; nb03 downloads them
+pinned to a commit SHA (raw 'main' is CDN-cached).
 
 Tenant model (verified on nb03, 2026-12-11/14):
   XFakt.App is LocalServer32; COM activation binds the FIRST registered client
   process, and IApp has no tenant switch. One client process == one Mandant.
-  So: detect the active Mandant, route SQL to that tenant's database, and SPOOL
-  journal requests of any other tenant instead of writing into the wrong CRM.
+  Clients start with `M:<MANDANT>` ('AuftragChSQL.exe M:ASERA').
+  So: detect the active Mandant, launch missing tenant clients automatically,
+  route SQL to the tenant's database, and SPOOL journal requests of a tenant
+  that cannot own the session (foreign client registered) instead of writing
+  into the wrong CRM. Closing foreign clients requires take_over/confirm.
 """
 from __future__ import annotations
 
@@ -21,22 +25,44 @@ import sys
 SRC = "sl_com_mcp.py"
 FILES = ("sl_tenants.py", "tenants.json", "test_sl_tenants.py")
 
-CONNECT_BODY = '''def _connect(mandant: str = "", timeout: int = 25):
-    """Attach the COM session and make sure it serves the requested Mandant.
+CONNECT_BODY = '''def _connect(mandant: str = "", timeout: int = 25, take_over: bool = False):
+    """Attach the COM session serving the requested Mandant, auto-starting its
+    client when needed.
 
-    The tenant is not chosen here: it is the tenant the client process is
-    logged into, and COM activation binds the first registered client, so one
-    session serves exactly one Mandant. A requested tenant the client is not
-    logged into raises sl_tenants.TenantNotActive - callers spool instead of
-    writing CRM data into the wrong Mandant.
+    COM activation binds the FIRST registered client, so one session serves
+    exactly one Mandant. Flow for a requested tenant:
+      1. bind it if its client already owns the session.
+      2. otherwise launch the tenant's client ('AuftragChSQL.exe M:<alias>') -
+         launching is non-destructive - and retry the bind.
+      3. if a foreign tenant's client owns the session: take_over=True closes
+         those clients (closes the user's ERP windows!) and binds the target;
+         otherwise raise TenantNotActive so callers spool.
     """
+    global _app, _login_ok
     alias = sl_tenants.resolve(CFG, mandant) if mandant else ""
     _pool.secrets = _secrets()
     _pool.timeout = timeout
+
+    def bind(app):
+        global _app, _login_ok
+        _app = app
+        _login_ok = _pool.is_logged_in(app)
+        return app
+
     try:
-        return _pool.connect(alias)
+        return bind(_pool.connect(alias))
     except sl_tenants.TenantNotActive:
-        raise
+        if not alias:
+            raise
+        _pool.ensure_launch(alias)          # start the tenant client if absent
+        _pool.failure.pop(alias, None)      # retry now, not after the cooldown
+        try:
+            return bind(_pool.connect(alias))
+        except sl_tenants.TenantNotActive:
+            if take_over:
+                _pool.failure.pop(alias, None)
+                return bind(_pool.ensure(alias, confirm=True))
+            raise
     except Exception as exc:
         running = _client_running()
         text = _exc_text(exc)
@@ -85,7 +111,7 @@ SQL_BODY = '''def _sql(sql: str, limit: int = 200, mandant: str = "") -> list[di
 '''
 
 SPOOL_GUARD = '''    try:
-        app = _connect(mandant)
+        app = _connect(mandant, take_over=take_over)
     except sl_tenants.TenantNotActive as exc:
         path = sl_tenants.spool_append(CFG, exc.want, {
             "mandant": exc.want, "adress_id": adress_id, "email": email,
@@ -96,8 +122,9 @@ SPOOL_GUARD = '''    try:
         return {"spooled": True, "mandant": exc.want, "active_mandant": exc.active,
                 "path": path,
                 "hint": "client session is on %s; journal queued for %s - run "
-                        "sl_flush_spool once a client is logged into %s"
-                        % (exc.active, exc.want, exc.want)}
+                        "sl_ensure_mandant(mandant=%r, take_over=true) to bind "
+                        "the session (closes other tenants' clients), then "
+                        "sl_flush_spool" % (exc.active, exc.want, exc.want)}
 
 '''
 
@@ -119,8 +146,8 @@ NEW_TOOLS = '''# ------------------------------- tenant tools ------------------
 @mcp.tool(annotations=RO)
 def sl_tenants_list() -> dict:
     """Configured Mandanten, their databases, COM session state, spool counts,
-    running client processes and the mailbox mapping. Call before choosing a
-    mandant argument."""
+    running client processes (with their M:<MANDANT> argument) and the mailbox
+    mapping. Call before choosing a mandant argument."""
     _pool.secrets = _secrets()
     return _pool.state()
 
@@ -130,7 +157,8 @@ def sl_active_mandant() -> dict:
     """Which Mandant the running client session serves right now."""
     _pool.secrets = _secrets()
     try:
-        return {"mandant": _pool.active(), "client_processes": sl_tenants.client_pids()}
+        return {"mandant": _pool.active(),
+                "clients": sl_tenants.running_clients()}
     except Exception as exc:
         return {"mandant": None, "error": _exc_text(exc)[:300]}
 
@@ -151,13 +179,47 @@ def sl_route_mail(mailbox: str) -> dict:
 
 
 @mcp.tool(annotations=WO)
-def sl_flush_spool(mandant: str, confirm: bool = False) -> dict:
+def sl_ensure_mandant(mandant: str, take_over: bool = False) -> dict:
+    """Make the COM session serve one Mandant, auto-starting its client.
+
+    Non-destructive part (no take_over): launches 'AuftragChSQL.exe M:<alias>'
+    if the tenant's client is not running. Destructive part (take_over=true):
+    closes client processes of OTHER tenants - the user's ERP windows! - so
+    COM activation binds the target tenant. Ask the user before take_over.
+    """
+    _pool.secrets = _secrets()
+    alias = sl_tenants.resolve(CFG, mandant)
+    plan = _pool.plan_for(alias)
+    if not take_over:
+        out = _pool.ensure_launch(alias)
+        out["com_bound"] = None
+        try:
+            out["com_bound"] = _pool.active()
+        except Exception as exc:
+            out["com_error"] = _exc_text(exc)[:200]
+        out["hint"] = ("session bound" if out.get("com_bound") == alias else
+                       "client ready; a foreign client owns the session - "
+                       "ask the user, then call again with take_over=true")
+        return out
+    try:
+        app = _pool.ensure(alias, confirm=True)
+        _pool.failure.pop(alias, None)
+        return {"mandant": alias, "com_bound": _pool.active(),
+                "app_ready": True, "clients": sl_tenants.running_clients()}
+    except Exception as exc:
+        return {"mandant": alias, "error": _exc_text(exc)[:300],
+                "clients": sl_tenants.running_clients()}
+
+
+@mcp.tool(annotations=WO)
+def sl_flush_spool(mandant: str, confirm: bool = False,
+                   take_over: bool = False) -> dict:
     """Journal the queued mails of one Mandant now that its client is active.
 
     Pops the tenants.json spool rows and replays them through COM
     EMailKontaktAnlegen. Refused without confirm=true; refuses when the client
-    is not logged into that Mandant (same guard as sl_attach_email). Rows that
-    fail stay queued.
+    is not logged into that Mandant (same guard as sl_attach_email; use
+    sl_ensure_mandant first). Rows that fail stay queued.
     """
     alias = sl_tenants.resolve(CFG, mandant)
     rows = sl_tenants.spool_read(CFG, alias)
@@ -166,11 +228,13 @@ def sl_flush_spool(mandant: str, confirm: bool = False) -> dict:
                 "hint": "set confirm=true to journal %d queued mail(s) into %s"
                         % (len(rows), alias)}
     try:
-        app = _connect(alias)
+        app = _connect(alias, take_over=take_over)
     except sl_tenants.TenantNotActive as exc:
         return {"flushed": 0, "queued": len(rows), "mandant": alias,
                 "active_mandant": exc.active,
-                "error": "client is on %s, spool is for %s" % (exc.active, alias)}
+                "error": "client is on %s, spool is for %s - run "
+                         "sl_ensure_mandant(mandant=%r, take_over=true) first"
+                         % (exc.active, alias, alias)}
     out, done = [], 0
     for row in rows:
         try:
@@ -195,21 +259,17 @@ def sl_flush_spool(mandant: str, confirm: bool = False) -> dict:
 
 @mcp.tool(annotations=RO)
 def sl_discover_args() -> dict:
-    """Command lines of running clients + the client exe path.
-
-    Use once per tenant to learn how the client is started, then fill
-    tenants.json['tenants'][alias]['launch_args'] so sl_start_client can start a
-    client for a tenant that is not running yet.
-    """
+    """Running clients + their command lines. The tenant switch is 'M:<MANDANT>'
+    (verified: 'AuftragChSQL.exe M:ASERA'); no argument = interactive login."""
     return sl_tenants.discover_args(CFG)
 
 
 @mcp.tool(annotations=WO)
 def sl_start_client(mandant: str, confirm: bool = False) -> dict:
-    """Start a SelectLine client process for one Mandant (needs launch_args).
+    """Start a SelectLine client process for one Mandant ('M:<alias>').
 
-    Refused without confirm=true. With empty launch_args the client opens its
-    login dialog and the user picks the tenant - tell the user to do that.
+    Launching does not close anything; sl_ensure_mandant uses it internally.
+    Refused without confirm=true so the model never spawns processes silently.
     """
     alias = sl_tenants.resolve(CFG, mandant)
     if not confirm:
@@ -230,11 +290,8 @@ RULES: list[tuple[str, str, int]] = [
      "_pool = sl_tenants.Pool(CFG, {})\n"
      "_app = None\n_login_ok = False\n", 1),
     ("def _connect(timeout: int = 25):",
-     "def _connect(mandant: str = \"\", timeout: int = 25):", 1),
+     "def _connect(mandant: str = \"\", timeout: int = 25, take_over: bool = False):", 1),
     ("app = _connect(", "app = _connect(mandant", 5),
-    ("                                  value_list: list[str], confirm: bool = False) -> dict:",
-     "                                  value_list: list[str], confirm: bool = False,\n"
-     "                                  mandant: str = \"\") -> dict:", 1),
     ("def sl_status() -> dict:", "def sl_status(mandant: str = \"\") -> dict:", 1),
     ("def sl_select(sql: str, limit: int = 200) -> dict:",
      "def sl_select(sql: str, limit: int = 200, mandant: str = \"\") -> dict:", 1),
@@ -248,7 +305,10 @@ RULES: list[tuple[str, str, int]] = [
      "def sl_contact_statuses(mandant: str = \"\") -> dict:", 1),
     ("                    automatik: bool = False, confirm: bool = False) -> dict:",
      "                    automatik: bool = False, confirm: bool = False,\n"
-     "                    mandant: str = \"\") -> dict:", 1),
+     "                    mandant: str = \"\", take_over: bool = False) -> dict:", 1),
+    ("                                  value_list: list[str], confirm: bool = False) -> dict:",
+     "                                  value_list: list[str], confirm: bool = False,\n"
+     "                                  mandant: str = \"\") -> dict:", 1),
     ('return {"rows": _sql(sql, limit)}',
      'return {"rows": _sql(sql, limit, mandant)}', 1),
     ("ORDER BY Adresstyp DESC, CRM_ADRESSEN_ID\"\n        % (like, like, like, like, like), limit=12)",
@@ -265,8 +325,8 @@ RULES: list[tuple[str, str, int]] = [
 ]
 
 SLICES = [
-    ("def _connect(mandant: str = \"\", timeout: int = 25):", "def _state(app) -> dict:",
-     CONNECT_BODY, "_connect"),
+    ("def _connect(mandant: str = \"\", timeout: int = 25, take_over: bool = False):",
+     "def _state(app) -> dict:", CONNECT_BODY, "_connect"),
     ("def _sql(sql: str, limit: int = 200) -> list[dict]:", "# --- PART2 ---",
      SQL_BODY + "# --- PART2 ---\n\n", "_sql"),
 ]
@@ -306,11 +366,9 @@ def _check(text: str, here: str) -> list[str]:
         problems.append("sl_attach_email: function not found")
     else:
         a, b = _fn_range(post, sig)
-        n = post[a:b].count("app = _connect(mandant)")
+        n = post[a:b].count("app = _connect(mandant")
         if n != 1:
             problems.append("sl_attach_email: expected 1 connect call in body, found %d" % n)
-    if "datetime" not in text.splitlines()[0:40]:
-        pass
     for name in FILES:
         if not os.path.exists(os.path.join(here, name)):
             problems.append("payload file missing: %s" % name)

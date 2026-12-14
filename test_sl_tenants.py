@@ -119,9 +119,93 @@ def test_pool_failure_cooldown():
         assert str(e) == "client not running"
 
 
-def test_launch_without_args_is_safe():
-    r = T.launch(CFG, "ASERA")
-    assert r["started"] is False and "launch_args" in r["reason"]
+def test_launch_defaults_to_M_switch():
+    # vendor switch verified on nb03: 'AuftragChSQL.exe M:ASERA'
+    saved = T.subprocess.Popen
+    T.subprocess.Popen = lambda *a, **k: None
+    try:
+        r = T.launch(CFG, "ASERA")
+        assert r["started"] is True and r["args"] == ["M:ASERA"]
+    finally:
+        T.subprocess.Popen = saved
+
+
+def test_plan_for():
+    pool = T.Pool(CFG, {})
+    pool_cfg_running = [
+        {"pid": 1, "mandant_arg": "TK", "cmd": "x"},
+        {"pid": 2, "mandant_arg": "ASERA", "cmd": "x M:ASERA"},
+    ]
+    saved = T.running_clients
+    T.running_clients = lambda *a, **k: list(pool_cfg_running)
+    try:
+        plan = pool.plan_for("ASERA")
+        assert plan["need_launch"] is False
+        assert [p["pid"] for p in plan["other_clients"]] == [1]
+        assert plan["need_kill"] is True
+        plan = pool.plan_for("TK")
+        assert [p["pid"] for p in plan["other_clients"]] == [2]
+        T.running_clients = lambda *a, **k: []
+        plan = pool.plan_for("ASERA")
+        assert plan["need_launch"] is True and plan["need_kill"] is False
+    finally:
+        T.running_clients = saved
+
+
+def test_ensure_launch_starts_missing_client():
+    pool = T.Pool(CFG, {})
+    launched = []
+    saved_p, saved_w, saved_r = T.subprocess.Popen, T.wait_for_client, T.running_clients
+    T.subprocess.Popen = lambda *a, **k: launched.append(a[0])
+    T.wait_for_client = lambda alias, timeout=40: {"pid": 42, "mandant_arg": alias}
+    T.running_clients = lambda *a, **k: []
+    try:
+        plan = pool.ensure_launch("ASERA")
+        assert launched and launched[0][1] == "M:ASERA"
+        assert plan["launched"]["pid"] == 42
+    finally:
+        T.subprocess.Popen, T.wait_for_client, T.running_clients = saved_p, saved_w, saved_r
+
+
+def test_ensure_requires_confirm_to_close_foreign_clients():
+    pool = T.Pool(CFG, {}, connect_timeout=1)
+
+    class AppTK:
+        def ApplicationReady(self):
+            return True
+        def Mandant(self):
+            return "TK"
+        def LoginReady(self):
+            return True
+
+    class AppASERA(AppTK):
+        def Mandant(self):
+            return "ASERA"
+
+    saved = T.running_clients, T.subprocess.Popen, T.wait_for_client, T.kill_pid
+    state = {"procs": [{"pid": 7, "mandant_arg": "TK", "cmd": "x"},
+                       {"pid": 9, "mandant_arg": "ASERA", "cmd": "x M:ASERA"}]}
+    T.running_clients = lambda *a, **k: list(state["procs"])
+    T.subprocess.Popen = lambda *a, **k: None
+    T.wait_for_client = lambda alias, timeout=40: {"pid": 9, "mandant_arg": alias}
+    pool._dispatch = lambda: (AppASERA() if any(
+        p["mandant_arg"] == "ASERA" for p in state["procs"]) else AppTK())
+    try:
+        try:
+            pool.ensure("ASERA")
+            raise AssertionError("expected TenantNotActive")
+        except T.TenantNotActive as e:
+            assert "confirm=true" in str(e) and e.active == "TK"
+        killed = []
+        def fake_kill(pid):
+            killed.append(pid)
+            state["procs"] = [p for p in state["procs"] if p["pid"] != pid]
+            return True
+        T.kill_pid = fake_kill
+        app = pool.ensure("ASERA", confirm=True)
+        assert app is not None and killed == [7] and pool.active() == "ASERA"
+    finally:
+        T.running_clients, T.subprocess.Popen, T.wait_for_client, T.kill_pid = saved
 
 
 def test_load_missing_file_defaults():
