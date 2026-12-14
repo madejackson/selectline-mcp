@@ -141,3 +141,17 @@ def test_tenants_json_ships_mapping():
     assert cfg["accounts"]["thermokon.ch"] == "TK"
     assert cfg["tenants"]["ASERA"]["db"] == "SL_MASERA"
     assert cfg["tenants"]["TK"]["db"] == "SL_MTK"
+
+
+if __name__ == "__main__":
+    fails = []
+    for _name in sorted(dir()):
+        if _name.startswith("test_"):
+            try:
+                globals()[_name]()
+                print("ok", _name)
+            except Exception as exc:
+                print("FAIL", _name, str(exc)[:200])
+                fails.append(_name)
+    print("ALL PASS" if not fails else "FAILURES: %s" % ", ".join(fails))
+    sys.exit(1 if fails else 0)

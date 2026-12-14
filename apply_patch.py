@@ -354,7 +354,11 @@ def main(target_dir: str, check_only: bool) -> None:
         open(path, "w", encoding="utf-8").write(_apply(text))
         print("patched %s (backup %s.bak)" % (path, path))
     for name in FILES:
-        shutil.copyfile(os.path.join(here, name), os.path.join(target_dir, name))
+        src = os.path.join(here, name)
+        dst = os.path.join(target_dir, name)
+        if os.path.abspath(src) == os.path.abspath(dst):
+            continue                      # already in place (patch run in-tree)
+        shutil.copyfile(src, dst)
         print("copied", name)
     print("next: py -3.12 -m py_compile sl_com_mcp.py && py -3.12 test_sl_tenants.py")
 

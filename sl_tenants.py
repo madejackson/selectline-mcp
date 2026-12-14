@@ -1,4 +1,4 @@
-"""SelectLine tenant layer: one Mandant per client process, spool for the rest.
+r"""SelectLine tenant layer: one Mandant per client process, spool for the rest.
 
 Verified on nb03 (2026-12-11/14): XFakt.App is a LocalServer32 COM server and
 COM activation always binds the FIRST registered client process - two running
