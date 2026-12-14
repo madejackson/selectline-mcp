@@ -58,7 +58,12 @@ def log(msg: str) -> None:
             fh.write(line)
     except OSError:
         pass
-    print(line.rstrip())
+    # pythonw has no stdout; the log file is the durable channel.
+    try:
+        if sys.stdout:
+            print(line.rstrip())
+    except Exception:
+        pass
 
 
 def acquire_lock() -> bool:
