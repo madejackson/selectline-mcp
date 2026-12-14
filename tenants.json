@@ -1,23 +1,31 @@
 {
   "default": "TK",
-  "mandanten": {
+  "sql_template": "DRIVER={ODBC Driver 17 for SQL Server};SERVER=dc01\\SELECTLINE;Database={db};Trusted_Connection=yes;",
+  "spool_dir": "C:\\Users\\mara\\AppData\\Local\\SelectLineJournal",
+  "tenants": {
     "TK": {
       "db": "SL_MTK",
-      "match_emails": ["@thermokon.ch"],
-      "launch_args": ["M:TK"],
-      "spool": "C:\\Users\\mara\\AppData\\Local\\SelectLineJournal\\journal_spool_TK.jsonl"
+      "label": "Thermokon",
+      "com_aliases": ["TK"],
+      "launch_args": ["M:TK"]
     },
     "ASERA": {
       "db": "SL_MASERA",
-      "match_emails": ["@asera.ch", "@doz.abbts.ch"],
-      "launch_args": ["M:ASERA"],
-      "spool": "C:\\Users\\mara\\AppData\\Local\\SelectLineJournal\\journal_spool_ASERA.jsonl"
+      "label": "Asera",
+      "com_aliases": ["ASERA", "MASERA", "MA"],
+      "launch_args": ["M:ASERA"]
     }
   },
   "accounts": {
-    "martin.raschle@doz.abbts.ch": "ASERA",
-    "martin.raschle@thermokon.ch": "TK",
-    "martin.raschle@asera.ch": "ASERA"
+    "asera.ch": "ASERA",
+    "sales@asera.ch": "ASERA",
+    "support@asera.ch": "ASERA",
+    "info@asera.ch": "ASERA",
+    "doz.abbts.ch": "ASERA",
+    "thermokon.ch": "TK",
+    "sales@thermokon.ch": "TK",
+    "support@thermokon.ch": "TK",
+    "info@thermokon.ch": "TK"
   },
   "daemon": {
     "interval_seconds": 60,

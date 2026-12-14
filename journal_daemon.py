@@ -4,12 +4,12 @@ The Outlook add-in journals an e-mail into the CRM of the Mandant whose client
 owns the COM session. Because one client process == one Mandant, mail for an
 inactive tenant is queued in that tenant's spool file. This daemon drains the
 spools: for every tenant with queued mail it ensures the tenant's client is
-running (starting it when absent) and replays the queue through COM
-EMailKontaktAnlegen.
+running - starting it when absent (sl_tenants.launch, 'M:<alias>') - and
+replays the queue through COM EMailKontaktAnlegen.
 
-Tenants are served SEQUENTIALLY - the COM session is exclusive, so activating
-tenant B closes tenant A's client (see sl_tenants.launch). A takeover outside
-the configured window is skipped and logged; the queue stays intact.
+Tenants are served SEQUENTIALLY: the COM session is exclusive, so activating
+tenant B closes tenant A's client. A takeover outside the configured window is
+skipped and logged; the queue stays intact.
 
   py -3.12 journal_daemon.py --once            # one pass, preview (no writes)
   py -3.12 journal_daemon.py --once --flush    # one pass, journal the queue
@@ -97,20 +97,23 @@ def in_window(spec: str, now: dt.datetime) -> bool:
 
 
 def tenant_states(sl_tenants, cfg: dict) -> list:
-    """One record per configured tenant: alias, queue length, running clients."""
+    """One record per configured tenant: alias, queue length, running clients.
+
+    Tenant keys live in cfg["tenants"] (tenants.json), as sl_tenants.resolve uses.
+    """
     running = {}
-    disc = sl_tenants.discover_args(cfg)
-    for info in disc.get("running", []):
+    for info in sl_tenants.discover_args(cfg).get("running", []):
         alias = (info.get("mandant") or "").upper()
         if alias:
             running.setdefault(alias, []).append(info)
     out = []
-    for alias, tenant in cfg.get("mandanten", {}).items():
+    for alias, tenant in cfg.get("tenants", {}).items():
         out.append({
             "alias": alias,
             "queued": len(sl_tenants.spool_read(cfg, alias)),
             "running": running.get(alias, []),
             "db": (tenant or {}).get("db", ""),
+            "label": (tenant or {}).get("label", alias),
         })
     return out
 
@@ -128,7 +131,11 @@ def note_failure(failures: dict, cfg: dict, alias: str, reason: str,
 
 
 def pass_once(sl_com, sl_tenants, cfg: dict, flush: bool, failures: dict) -> int:
-    """One scheduling pass. Returns the number of journalled mails."""
+    """One scheduling pass. Returns the number of journalled mails.
+
+    Client startup is delegated to sl_com_mcp._connect -> sl_tenants.ensure_launch,
+    which starts 'AuftragChSQL.exe M:<alias>' when no client serves the tenant.
+    """
     now = dt.datetime.now()
     states = tenant_states(sl_tenants, cfg)
     eager = cfg_value(cfg, "eager_mandanten") or []
