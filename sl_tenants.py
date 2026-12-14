@@ -191,6 +191,33 @@ def spool_take(cfg: dict, tenant: str) -> list:
     return rows
 
 
+def com_server_path() -> str:
+    """The exe COM activation launches for 'XFakt.App' (HKCR Clsid -> CLSID\\
+    LocalServer32). Verified nb03: 'C:\\PROGRA~2\\SELECT~1\\AUFTRA~1.EXE' - the
+    client itself. Consequence: Dispatch('XFakt.App') can spawn a client with no
+    M: argument, which opens the login dialog and blocks activation. Never call
+    Dispatch when no logged-in client is registered."""
+    try:
+        import winreg
+    except ImportError:
+        return ""          # not Windows (CI): nothing to report
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, "XFakt.App\\Clsid") as k:
+            clsid = winreg.QueryValue(k, None)
+    except OSError:
+        return ""
+    for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        for sub in (r"SOFTWARE\Classes\CLSID\%s\LocalServer32" % clsid,
+                    r"SOFTWARE\Wow6432Node\Classes\CLSID\%s\LocalServer32" % clsid):
+            try:
+                with winreg.OpenKey(root, sub) as k:
+                    return winreg.QueryValue(k, None)
+            except OSError:
+                continue
+    return ""
+
+
 def window_tenants() -> dict[int, str]:
     """pid -> tenant, read from the client window title.
 
@@ -430,6 +457,11 @@ class Pool:
             raise RuntimeError(msg)
         try:
             app, mandant = self.attach()
+        except SessionStale:
+            # a dead session is not a tenant mismatch: report it, do not cool down
+            self.apps.pop(alias.upper(), None)
+            self.login_ok.pop(alias.upper(), None)
+            raise
         except Exception as exc:
             self.failure[alias] = (time.time(), str(exc)[:400])
             self.apps.pop(alias.upper(), None)

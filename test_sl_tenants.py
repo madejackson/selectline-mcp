@@ -225,6 +225,45 @@ def test_ensure_requires_confirm_to_close_foreign_clients():
         T.running_clients, T.subprocess.Popen, T.wait_for_client, T.kill_pid = saved
 
 
+def test_stale_session_detected_and_not_cooled_down():
+    """dc01 401 'SessionId' = dead session: raise SessionStale, no cooldown,
+    and no spool-worthy TenantNotActive."""
+    pool = T.Pool(CFG, {}, connect_timeout=1)
+
+    class DeadApp:
+        def ApplicationReady(self):
+            return True
+        def LoginReady(self):
+            return True
+        def Mandant(self):
+            raise RuntimeError('HTTP 401 - Die SessionId ist nicht vorhanden '
+                               'oder ungültig. - PUT /api/SessionManagement/'
+                               'SessionInformation/ComLicences')
+
+    pool._dispatch = lambda: DeadApp()
+    saved = T.running_clients
+    T.running_clients = lambda *a, **k: []
+    try:
+        try:
+            pool.connect("ASERA")
+            raise AssertionError("expected SessionStale")
+        except T.SessionStale as e:
+            assert "restart Outlook" in str(e)
+        assert "ASERA" not in pool.failure      # not cooled down
+    finally:
+        T.running_clients = saved
+
+
+def test_com_server_path_is_the_client_exe():
+    """HKCR\\XFakt.App\\Clsid -> CLSID\\LocalServer32 points at the client exe
+    (nb03: C:\\PROGRA~2\\SELECT~1\\AUFTRA~1.EXE), i.e. Dispatch can launch a
+    client itself - never dispatch with zero logged-in clients."""
+    path = T.com_server_path()
+    if not path:                      # non-Windows CI
+        return
+    assert "Auftra" in path.title() or "SELECT" in path.upper()
+
+
 def test_load_missing_file_defaults():
     T.TENANTS_FILE = os.path.join(TMP, "nope.json")
     cfg = T.load()
