@@ -54,7 +54,15 @@ CONNECT_BODY = '''def _connect(mandant: str = "", timeout: int = 25, take_over: 
     except sl_tenants.TenantNotActive:
         if not alias:
             raise
-        _pool.ensure_launch(alias)          # start the tenant client if absent
+        # Only spawn when the session is provably NOT already serving the
+        # target (an argless client has an unknown tenant - COM decides it).
+        session = ""
+        try:
+            session = _pool.active()
+        except Exception:
+            pass
+        if session != alias:
+            _pool.ensure_launch(alias)      # start the tenant client if absent
         _pool.failure.pop(alias, None)      # retry now, not after the cooldown
         try:
             return bind(_pool.connect(alias))
