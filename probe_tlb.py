@@ -84,7 +84,11 @@ def dump():
             print(f"    var  {vname} memid={vd.memid}")
 
 
-info = gencache.GetGeneratedModule(PROGID)
+info = None
+try:
+    info = gencache.GetGeneratedInfo(PROGID)
+except Exception as exc:
+    print("GetGeneratedInfo:", repr(exc)[:120])
 if info:
     module, CLSID, itfs = info
     print("generated module:", module, "CLSID:", CLSID, "interfaces:", itfs)
