@@ -134,8 +134,9 @@ def test_plan_for():
     pool = T.Pool(CFG, {})
     saved = T.running_clients
     T.running_clients = lambda *a, **k: [
-        {"pid": 1, "mandant_arg": "TK", "cmd": "x"},
-        {"pid": 2, "mandant_arg": "ASERA", "cmd": "x M:ASERA"}]
+        {"pid": 1, "mandant_arg": "TK", "title_mandant": "TK", "mandant": "TK", "cmd": "x"},
+        {"pid": 2, "mandant_arg": "ASERA", "title_mandant": "ASERA",
+         "mandant": "ASERA", "cmd": "x M:ASERA"}]
     try:
         plan = pool.plan_for("ASERA")
         assert plan["need_launch"] is False
@@ -155,7 +156,8 @@ def test_plan_for_argless_client_is_unknown():
     picked it) - it must NOT trigger a duplicate launch; COM decides it."""
     pool = T.Pool(CFG, {})
     saved = T.running_clients
-    T.running_clients = lambda *a, **k: [{"pid": 1, "mandant_arg": "", "cmd": "x"}]
+    T.running_clients = lambda *a, **k: [
+        {"pid": 1, "mandant_arg": "", "title_mandant": "", "mandant": "", "cmd": "x"}]
     try:
         plan = pool.plan_for("ASERA")
         assert plan["need_launch"] is False          # no duplicate client
@@ -196,8 +198,10 @@ def test_ensure_requires_confirm_to_close_foreign_clients():
             return "ASERA"
 
     saved = T.running_clients, T.subprocess.Popen, T.wait_for_client, T.kill_pid
-    state = {"procs": [{"pid": 7, "mandant_arg": "TK", "cmd": "x"},
-                       {"pid": 9, "mandant_arg": "ASERA", "cmd": "x M:ASERA"}]}
+    state = {"procs": [{"pid": 7, "mandant_arg": "TK", "title_mandant": "TK",
+                        "mandant": "TK", "cmd": "x"},
+                       {"pid": 9, "mandant_arg": "ASERA", "title_mandant": "ASERA",
+                        "mandant": "ASERA", "cmd": "x M:ASERA"}]}
     T.running_clients = lambda *a, **k: list(state["procs"])
     T.subprocess.Popen = lambda *a, **k: None
     T.wait_for_client = lambda alias, timeout=40: {"pid": 9, "mandant_arg": alias}

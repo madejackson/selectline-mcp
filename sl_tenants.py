@@ -138,6 +138,20 @@ def tenant_for_email(cfg: dict, email: str) -> str:
     return best
 
 
+class SessionStale(RuntimeError):
+    """COM session is dead: dc01 answers 'HTTP 401 - Die SessionId ist nicht
+    vorhanden oder ungültig' (PUT /api/SessionManagement/SessionInformation/
+    ComLicences). Verified nb03 2026-12-14: after closing the client that owned
+    the session, Dispatch('XFakt.App') returns an object whose Mandant() raises
+    this, and launching a fresh client does NOT revive it. The add-in registers
+    the session with the logged-in client, so restarting Outlook recovers it."""
+
+
+def _is_stale_session(exc: Exception) -> bool:
+    text = str(exc)
+    return "SessionId" in text or "ComLicences" in text
+
+
 def spool_path(cfg: dict, tenant: str) -> str:
     d = cfg.get("spool_dir") or os.path.join(HERE, "spool")
     return os.path.join(d, "journal_spool_%s.jsonl" % (tenant or "?").upper())
@@ -177,29 +191,68 @@ def spool_take(cfg: dict, tenant: str) -> list:
     return rows
 
 
+def window_tenants() -> dict[int, str]:
+    """pid -> tenant, read from the client window title.
+
+    Verified nb03 2026-12-14: the client window is
+    'Auftrag - Asera AG [ASERA]' / 'Auftrag - Thermokon Sensortechnik Schweiz
+    AG [TK]' - the bracketed code is the tenant AND proof of a finished login.
+    Stronger than the launch argument (an argless client is classified too).
+    """
+    import ctypes
+    import ctypes.wintypes
+    import re
+
+    user32 = ctypes.windll.user32
+    found: dict[int, str] = {}
+    cb_type = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_int, ctypes.c_void_p)
+
+    def cb(hwnd, _ctx):
+        buf = ctypes.create_unicode_buffer(256)
+        user32.GetWindowTextW(hwnd, buf, 256)
+        m = re.search(r"\[([A-Za-z0-9_]+)\]\s*$", buf.value or "")
+        if m:
+            pid = ctypes.wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value:
+                found[pid.value] = m.group(1).upper()
+        return True
+
+    try:
+        user32.EnumWindows(cb_type(cb), 0)
+    except Exception:
+        return {}          # non-interactive station / headless: titles unusable
+    return found
+
+
 def running_clients(exe_name: str = CLIENT_EXE_NAME) -> list[dict]:
-    """Running client processes with the tenant they were launched for.
+    """Running client processes with their tenant (launch arg, else window title).
 
     Evidence nb03 2026-12-14: the vendor launches a tenant client with the
     argument `M:<MANDANT>` ('AuftragChSQL.exe M:ASERA'); a client launched
-    without it opens the login dialog and picks the tenant interactively.
+    without it picks the tenant in the login dialog, so its tenant comes from
+    the window title.
     """
     out = subprocess.run(
         ["powershell", "-NoProfile", "-Command",
          'Get-CimInstance Win32_Process -Filter "Name=\'%s\'" | '
          'ForEach-Object { "$($_.ProcessId)|$($_.CommandLine)" }' % exe_name],
         capture_output=True, text=True).stdout
+    titles = window_tenants()
     procs = []
     for line in out.splitlines():
         pid, _, cmd = line.partition("|")
         cmd = cmd.strip()
         if not cmd:
             continue
-        want = ""
+        pid_i = int(pid.strip() or 0)
+        arg = ""
         for tok in cmd.split()[1:]:
             if tok.upper().startswith("M:"):
-                want = tok[2:]
-        procs.append({"pid": int(pid.strip() or 0), "mandant_arg": want,
+                arg = tok[2:]
+        procs.append({"pid": pid_i, "mandant_arg": arg,
+                      "title_mandant": titles.get(pid_i, ""),
+                      "mandant": arg.upper() or titles.get(pid_i, ""),
                       "cmd": cmd[:200]})
     return procs
 
@@ -320,7 +373,11 @@ class Pool:
             raise RuntimeError("Login failed: %s" % str(exc)[:200]) from exc
 
     def attach(self):
-        """Attach + log in to whatever client is registered. Cached per tenant."""
+        """Attach + log in to whatever client is registered. Cached per tenant.
+
+        Mandant() is called unprotected: it proxies to dc01 with the COM
+        SessionId, so its 401 is the live proof that the session is dead.
+        """
         app = self._dispatch()
         if not self._wait_ready(app):
             running = client_pids()
@@ -330,7 +387,17 @@ class Pool:
                 "tenant." % (self.timeout, running or "none"))
         if not self._login(app):
             raise RuntimeError("Login refused by the client session")
-        tenant = _str(app, "Mandant") or ""
+        try:
+            tenant = str(app.Mandant()).strip()
+        except Exception as exc:
+            if _is_stale_session(exc):
+                raise SessionStale(
+                    "COM session is dead (dc01: SessionId invalid). Clients of "
+                    "tenants: %s. The session is registered by the Outlook add-in "
+                    "with the logged-in client - restart Outlook to re-register "
+                    "it." % [(p["pid"], p["mandant"] or "?")
+                             for p in running_clients()]) from exc
+            raise
         self.apps[tenant.upper()] = app
         self.login_ok[tenant.upper()] = True
         return app, tenant
@@ -391,12 +458,12 @@ class Pool:
         """
         alias = resolve(self.cfg, alias)
         procs = running_clients()
-        # A client launched without M:<MANDANT> has an unknown tenant (picked in
-        # the login dialog); COM's Mandant() is the only authority for it.
-        target = [p for p in procs if matches(self.cfg, alias, p["mandant_arg"])]
-        unknown = [p for p in procs if not p["mandant_arg"]]
+        # tenant = launch arg, else window title '[TK]'; only a client with
+        # neither has an unknown tenant.
+        target = [p for p in procs if matches(self.cfg, alias, p["mandant"])]
+        unknown = [p for p in procs if not p["mandant"]]
         others = [p for p in procs
-                  if p["mandant_arg"] and not matches(self.cfg, alias, p["mandant_arg"])]
+                  if p["mandant"] and not matches(self.cfg, alias, p["mandant"])]
         return {"mandant": alias, "target_clients": target,
                 "unknown_clients": unknown, "other_clients": others,
                 "need_launch": not target and not unknown,
