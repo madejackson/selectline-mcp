@@ -99,8 +99,9 @@ def in_window(spec: str, now: dt.datetime) -> bool:
 def tenant_states(sl_tenants, cfg: dict) -> list:
     """One record per configured tenant: alias, queue length, running clients."""
     running = {}
-    for info in sl_tenants.discover_args(cfg):
-        alias = info.get("mandant")
+    disc = sl_tenants.discover_args(cfg)
+    for info in disc.get("running", []):
+        alias = (info.get("mandant") or "").upper()
         if alias:
             running.setdefault(alias, []).append(info)
     out = []
