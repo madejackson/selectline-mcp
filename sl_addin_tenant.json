@@ -1,0 +1,14 @@
+{
+  "tenants": {
+    "asera.ch": "ASERA",
+    "thermokon.ch": "TK"
+  },
+  "default_tenant": "TK",
+  "id_status": 2,
+  "richtung_in": "E",
+  "richtung_out": "A",
+  "save_msg": true,
+  "msg_dir": "C:\\Users\\mara\\AppData\\Local\\SelectLineJournal",
+  "privat_kontakt": 0,
+  "confirm": false
+}

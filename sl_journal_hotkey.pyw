@@ -21,6 +21,7 @@ import sys
 import time
 import ctypes
 import threading
+import win32gui
 
 HK_JOURNAL = 1
 HK_STATUS = 2
@@ -77,16 +78,120 @@ def _trace(text: str) -> None:
         pass
 
 
-def _toast(title, text):
-    """Message box on its own daemon thread. MessageBox blocks, and blocking
-    the hotkey pump's thread would swallow the next keypress."""
-    import threading
+WS_POPUP = 0x80000000
+WS_VISIBLE = 0x10000000
+WS_EX_TOPMOST = 0x00000008
+WS_EX_TOOLWINDOW = 0x00000080
+WM_PAINT = 0x000F
+WM_ERASEBKGND = 0x0014
+WM_TIMER = 0x0113
+WM_DESTROY = 0x0002
+WM_CLOSE = 0x0010
+DT_TOP, DT_LEFT, DT_WORDBREAK = 0x0000, 0x0000, 0x0010
+TOAST_MS = 6000
+
+
+def _proto():
+    u, g = ctypes.windll.user32, ctypes.windll.gdi32
+    VP = ctypes.c_void_p
+    u.GetDC.restype = VP
+    u.GetDC.argtypes = [VP]
+    u.ReleaseDC.argtypes = [VP, VP]
+    u.FillRect.argtypes = [VP, ctypes.c_void_p, VP]
+    u.DrawTextW.restype = ctypes.c_int
+    u.DrawTextW.argtypes = [VP, ctypes.c_wchar_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint]
+    g.SetBkMode.argtypes = [VP, ctypes.c_int]
+    g.SetTextColor.argtypes = [VP, ctypes.c_uint]
+    g.CreateFontW.restype = VP
+    g.SelectObject.restype = VP
+    g.SelectObject.argtypes = [VP, VP]
+    g.DeleteObject.argtypes = [VP]
+    g.GetStockObject.restype = VP
+    g.GetStockObject.argtypes = [ctypes.c_int]
+
+
+_proto()
+
+def _toast_window(title, text):
+    """Small topmost box near the tray, auto-closes. No dialog, no click."""
+    gdi = ctypes.windll.gdi32
+    user = ctypes.windll.user32
+    work = ctypes.wintypes.RECT() if hasattr(ctypes, "wintypes") else None
+    area = [0, 0, 1280, 1024]
+    try:
+        import ctypes.wintypes as wt
+        r = wt.RECT()
+        user.SystemParametersInfoW(0x0030, 0, ctypes.byref(r), 0)
+        area = [r.left, r.top, r.right, r.bottom]
+    except Exception:
+        pass
+    w, h = 460, 150
+    left, top = area[2] - w - 24, area[3] - h - 24
+    lines = [title] + str(text).splitlines()
+    body = "\n".join(lines)[:1500]
+
+    def wnd_proc(hwnd, msg, wparam, lparam):
+        if msg == WM_PAINT:
+            hdc = user.GetDC(hwnd)
+            r = ctypes.wintypes.RECT()
+            user.GetClientRect(hwnd, ctypes.byref(r))
+            user.FillRect(hdc, ctypes.byref(r), gdi.GetStockObject(0))
+            gdi.SetBkMode(hdc, 1)          # TRANSPARENT
+            font = gdi.CreateFontW(16, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, "Segoe UI")
+            gdi.SelectObject(hdc, font)
+            gdi.SetTextColor(hdc, ctypes.c_uint(0x00202020))
+            user.DrawTextW(hdc, body, -1, ctypes.byref(r), DT_TOP | DT_LEFT | DT_WORDBREAK)
+            gdi.SelectObject(hdc, gdi.GetStockObject(0))   # reset font roughly
+            gdi.DeleteObject(font)
+            user.ReleaseDC(hwnd, hdc)
+            user.ValidateRect(hwnd, 0)
+            return 0
+        if msg == WM_TIMER:
+            user.KillTimer(hwnd, 1)
+            win32gui.DestroyWindow(hwnd)
+            return 0
+        if msg == WM_CLOSE:
+            win32gui.DestroyWindow(hwnd)
+            return 0
+        if msg == WM_DESTROY:
+            win32gui.PostQuitMessage(0)
+            return 0
+        return win32gui.DefWindowProc(hwnd, msg, wparam, lparam)
 
     def show():
-        u = ctypes.windll.user32
-        u.MessageBoxW(0, str(text)[:3000], title, 0x0040 | 0x0008)  # INFO | TOPMOST
+        cls = "SLToast"
+        hinst = ctypes.windll.kernel32.GetModuleHandleW(0)
+        try:
+            wc = win32gui.WNDCLASS()
+            wc.lpfnWndProc = wnd_proc
+            wc.hInstance = hinst
+            wc.lpszClassName = cls
+            wc.hbrBackground = gdi.GetStockObject(0)   # WHITE_BRUSH
+            wc.hCursor = user.LoadCursorW(0, 0)
+            win32gui.RegisterClass(wc)
+        except Exception:
+            pass
+        hwnd = win32gui.CreateWindowEx(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, cls,
+                                        "SelectLine", WS_POPUP | WS_VISIBLE,
+                                        left, top, w, h, 0, 0, hinst, None)
+        user.SetTimer(hwnd, 1, TOAST_MS, 0)
+        user.ShowWindow(hwnd, 5)
+        user.UpdateWindow(hwnd)
+        msg = ctypes.wintypes.MSG()
+        while user.GetMessageW(ctypes.byref(msg), 0, 0, 0) > 0:
+            user.TranslateMessage(ctypes.byref(msg))
+            user.DispatchMessageW(ctypes.byref(msg))
 
     threading.Thread(target=show, daemon=True).start()
+
+
+def _toast(title, text, warning=False):
+    """Notification, not a dialog: nothing to click, disappears on its own."""
+    _trace("notify: %s | %s" % (title, str(text)[:200]))
+    try:
+        _toast_window(title + (" !" if warning else ""), text)
+    except Exception as e:
+        _trace("notify failed: %s" % str(e)[:200])
 
 
 def _journal_selection(mod, outlook):
