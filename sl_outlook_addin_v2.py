@@ -28,6 +28,18 @@ import os
 import sys
 import time
 
+# When hosted inside Office (Click-to-Run), pythoncom/win32com are not on the
+# embedded interpreter's sys.path. Register them before import.
+if "win32com" not in sys.modules:
+    for _extra in (
+        os.path.join(os.environ.get("LOCALAPPDATA", ""),
+                     "Programs", "Python", "Python312", "Lib", "site-packages"),
+        os.path.join(os.environ.get("LOCALAPPDATA", ""),
+                     "Programs", "Python", "Python312"),
+    ):
+        if _extra and os.path.isdir(_extra) and _extra not in sys.path:
+            sys.path.insert(0, _extra)
+
 import pythoncom
 import win32com.client as wc
 
