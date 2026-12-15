@@ -20,6 +20,7 @@ import os
 import sys
 import time
 import ctypes
+import threading
 
 HK_JOURNAL = 1
 HK_STATUS = 2
@@ -98,10 +99,13 @@ def _journal_selection(mod, outlook):
     mails = [m for m in sel if m.Class == 43]
     if not mails:
         return [], ["Keine E-Mail ausgewaehlt."]
+    _trace("Auswahl: %d Mail(s), %s" % (len(mails), "; ".join(str(m.Subject)[:40] for m in mails)))
     done, skipped = [], []
     for mail in mails:
+        _trace("journalisiere %s" % str(mail.Subject)[:60])
         ok, line = addin._journal_one(mail, cfg)
         (done if ok else skipped).append(line)
+        _trace("ergebnis: %s" % line[:200])
     return done, skipped
 
 
@@ -112,24 +116,50 @@ def _report(done, skipped):
     return text
 
 
+def _work(fn, title, ctx):
+    """Journal/COM work runs off the pump thread. SelectLine login and the
+    confirm box can block for minutes; blocking wnd_proc would freeze the
+    message pump and swallow every later hotkey."""
+    global BUSY
+    if BUSY:
+        _toast(title, "Letzter Vorgang laeuft noch - bitte warten.")
+        return
+    BUSY = True
+
+    def run():
+        try:
+            text = fn(ctx)
+        except Exception as e:
+            _trace("fehler: %s" % str(e)[:400])
+            text = "Fehler: %s" % str(e)[:500]
+        finally:
+            BUSY = False
+        _toast(title, text)
+
+    threading.Thread(target=run, daemon=True).start()
+
+
 def _do_journal(ctx):
-    _trace("WM_HOTKEY journal (id=%s)" % ctx.id)
+    _work(_journal_task, "SelectLine Kontaktjournal", ctx)
+
+
+def _journal_task(ctx):
     if ctx.mod is None:
         ctx.mod = _module()
     if ctx.outlook is None:
         ctx.outlook = _outlook()
     done, skipped = _journal_selection(ctx.mod, ctx.outlook)
-    _toast("SelectLine Kontaktjournal", _report(done, skipped))
+    return _report(done, skipped)
 
 
 def _do_status(ctx):
-    _trace("WM_HOTKEY status (id=%s)" % ctx.id)
-    try:
-        if ctx.mod is None:
-            ctx.mod = _module()
-        _toast("SelectLine Status", ctx.mod._status_lines(ctx.mod._cfg()))
-    except Exception as e:
-        _toast("SelectLine Status", "Fehler: %s" % str(e)[:400])
+    _work(_status_task, "SelectLine Status", ctx)
+
+
+def _status_task(ctx):
+    if ctx.mod is None:
+        ctx.mod = _module()
+    return ctx.mod._status_lines(ctx.mod._cfg())
 
 
 def main_test():
@@ -148,6 +178,9 @@ class Ctx:
     id = None
 
 
+BUSY = False
+
+
 def main_hotkey():
     import win32gui
 
@@ -159,6 +192,8 @@ def main_hotkey():
                     _do_journal(Ctx)
                 elif wparam == HK_STATUS:
                     _do_status(Ctx)
+                else:
+                    _trace("WM_HOTKEY unbekannt id=%s" % wparam)
             except Exception as e:
                 _trace("fehler: %s" % str(e)[:400])
                 _toast("SelectLine Kontaktjournal", "Fehler: %s" % str(e)[:500])
