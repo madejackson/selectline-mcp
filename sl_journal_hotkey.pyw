@@ -35,7 +35,7 @@ def _addin():
     if _here() not in sys.path:
         sys.path.insert(0, _here())
     import sl_outlook_addin_v2 as A
-    return A
+    return A.SelectLineJournalAddin()
 
 
 def _outlook():
@@ -96,15 +96,12 @@ def _do_status(ctx):
 
 
 def main_test():
-    A = _addin()
-    out = _outlook()
-    done, skipped = _journal_selection(A, out)
+    done, skipped = _journal_selection(_addin(), _outlook())
     print(_report(done, skipped))
 
 
 def main_run():
-    A = _addin()
-    done, skipped = _journal_selection(A, _outlook())
+    done, skipped = _journal_selection(_addin(), _outlook())
     _toast("SelectLine Kontaktjournal", _report(done, skipped))
 
 
