@@ -110,8 +110,35 @@ def main_hotkey():
         win32gui.DispatchMessage(msg)
 
 
+def main_run():
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import sl_outlook_addin_v2 as A
+    import win32com.client as wc
+    import win32api
+    outlook = wc.GetObject("Outlook.Application")
+    addin = A.SelectLineJournalAddin()
+    addin.application = outlook
+    done, skipped = _journal_selection(addin, outlook)
+    text = "Abgelegt: %d\n%s" % (len(done), "\n".join(done[:15]))
+    if skipped:
+        text += "\n\nUebersprungen: %d\n%s" % (len(skipped), "\n".join(skipped[:15]))
+    win32api.MessageBox(0, text[:3000], "SelectLine Kontaktjournal", 0x40)
+
+
+def main_prime():
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import sl_outlook_addin_v2 as A
+    cfg = A._cfg()
+    A._instance_for(cfg["default_tenant"], cfg)
+
+
 if __name__ == "__main__":
+    import os
     if "--test" in sys.argv:
         main_test()
+    elif "--run" in sys.argv:
+        main_run()
+    elif "--prime" in sys.argv:
+        main_prime()
     else:
         main_hotkey()
