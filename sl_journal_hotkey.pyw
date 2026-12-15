@@ -40,10 +40,13 @@ def _addin():
 
 def _outlook():
     import win32com.client as wc
+    from win32com.client import gencache
+    obj = wc.GetActiveObject("Outlook.Application")
     try:
-        return wc.GetActiveObject("Outlook.Application")
+        # Early binding: late-bound Explorer/Folder expose no properties.
+        return gencache.EnsureDispatch(obj)
     except Exception:
-        return wc.GetObject("Outlook.Application")
+        return obj
 
 
 def _toast(title, text):
