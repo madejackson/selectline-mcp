@@ -79,6 +79,7 @@ def _report(done, skipped):
 
 
 def _do_journal(ctx):
+    _trace("WM_HOTKEY journal")
     if ctx.mod is None:
         ctx.mod = _module()
     if ctx.outlook is None:
@@ -88,6 +89,7 @@ def _do_journal(ctx):
 
 
 def _do_status(ctx):
+    _trace("WM_HOTKEY status")
     try:
         if ctx.mod is None:
             ctx.mod = _module()
@@ -135,10 +137,25 @@ def main_hotkey():
     win32gui.RegisterClass(wc)
     hwnd = win32gui.CreateWindow(wc.lpszClassName, "SelectLine", 0, 0, 0, 0, 0, 0, 0, None, None)
     u = ctypes.windll.user32
-    if not u.RegisterHotKey(hwnd, HK_JOURNAL, MOD_CONTROL | MOD_ALT, VK_J):
-        raise SystemExit("RegisterHotKey Strg+Alt+J fehlgeschlagen")
-    if not u.RegisterHotKey(hwnd, HK_STATUS, MOD_CONTROL | MOD_ALT, VK_K):
-        raise SystemExit("RegisterHotKey Strg+Alt+K fehlgeschlagen")
+    mod_norepeat = 0x4000
+
+    def bind(ids, label):
+        for vk, name in ids:
+            if u.RegisterHotKey(hwnd, ids[0][0], MOD_CONTROL | MOD_ALT | mod_norepeat, vk):
+                _trace("%s registriert (%s) hwnd=%s" % (label, name, hwnd))
+                return name
+        _trace("%s: kein Hotkey frei (%s)" % (label, ", ".join(n for _, n in ids)))
+        return None
+
+    j = bind(JOURNAL_COMBOS, "Journal")
+    k = bind(STATUS_COMBOS, "Status")
+    if not j:
+        raise SystemExit("Kein Hotkey für Journal verfügbar")
+    _toast("SelectLine Kontaktjournal",
+           "Hotkey %s\nStrg+Alt+J = journalisieren, Strg+Alt+K = Mandanten-Status." % j
+           if j != "Strg+Alt+J" else
+           "Hotkey aktiv: Strg+Alt+J journalisiert die markierte Mail, "
+           "Strg+Alt+K zeigt den Mandanten-Status.")
     win32gui.PumpMessages()
 
 
