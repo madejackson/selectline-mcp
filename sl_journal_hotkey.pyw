@@ -137,7 +137,7 @@ def main_hotkey():
         raise SystemExit("RegisterHotKey Strg+Alt+K fehlgeschlagen")
     import ctypes.wintypes as wt
     msg = wt.MSG()
-    while win32gui.GetMessage(msg, 0, 0, 0) > 0:
+    while win32gui.GetMessage(msg, 0, 0) > 0:
         win32gui.TranslateMessage(msg)
         win32gui.DispatchMessage(msg)
 
