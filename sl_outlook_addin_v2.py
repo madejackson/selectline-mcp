@@ -344,10 +344,10 @@ def _warm_instance(want: str, cfg: dict) -> None:
 def _log(text: str) -> None:
     """Append to the add-in log. No console, no child process - Outlook owns
     the desktop; a spawned shell would flash a terminal window."""
-    path = os.path.join(cfg["msg_dir"], "addin.log")
+    d = DEFAULT_CONFIG["msg_dir"]
     try:
-        os.makedirs(cfg["msg_dir"], exist_ok=True)
-        with open(path, "a", encoding="utf-8") as fh:
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "addin.log"), "a", encoding="utf-8") as fh:
             fh.write("%s %s\n" % (dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), text))
     except OSError:
         pass
@@ -401,6 +401,7 @@ class SelectLineJournalAddin:
     # ---- IDTExtensibility2 -------------------------------------------------
     def OnConnection(self, application, connectMode, addinInst, custom):
         self.application = application
+        _log("OnConnection mode=%s addin=%s" % (connectMode, addinInst))
 
     def OnDisconnection(self, removeMode, disconnectSummary):
         self.application = None
@@ -418,6 +419,7 @@ class SelectLineJournalAddin:
 
         cfg = _cfg()
         want = cfg["default_tenant"]
+        _log("OnStartupComplete: priming %s" % want)
         threading.Thread(target=_warm_instance, args=(want, cfg),
                          daemon=True).start()
 
