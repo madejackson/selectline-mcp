@@ -40,7 +40,10 @@ def _addin():
 
 def _outlook():
     import win32com.client as wc
-    return wc.GetObject("Outlook.Application")
+    try:
+        return wc.GetActiveObject("Outlook.Application")
+    except Exception:
+        return wc.GetObject("Outlook.Application")
 
 
 def _toast(title, text):
