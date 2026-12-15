@@ -42,6 +42,10 @@ if "win32com" not in sys.modules:
 
 import pythoncom
 import win32com.client as wc
+try:
+    import sl_journal_dedup as _dedup
+except Exception:      # missing module -> no dedup, journaling still works
+    _dedup = None
 
 PROGID = "SelectLine.JournalAddin"
 CLSID = "{D6E3B7C4-52A8-4E46-9C1E-7A55B7D34B0A}"
@@ -53,6 +57,8 @@ IID_IRibbonExtensibility = "{000C0064-0000-0000-C000-000000000046}"
 ADDIN_KEY = r"Software\Microsoft\Office\Outlook\Addins\%s" % PROGID
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)   # sl_journal_dedup, tenants.json live next to this file
 CONFIG_PATH = os.path.join(HERE, "sl_addin_tenant.json")
 SECRETS_PATH = os.path.join(HERE, "secrets.env")
 
@@ -72,7 +78,9 @@ DEFAULT_CONFIG = {
     "save_msg": True,          # save the .msg and hand its path to SelectLine (Pfad)
     "msg_dir": os.path.join(os.environ.get("LOCALAPPDATA", HERE), "SelectLineJournal"),
     "privat_kontakt": 0,
-    "confirm": True,           # ask before every write
+    "confirm": False,          # write without asking
+    "auto_read": True,         # journal a mail when it is opened/read
+    "spool_dir": os.path.join(os.environ.get("LOCALAPPDATA", HERE), "SelectLineJournal"),
 }
 
 RIBBON_XML = """<?xml version="1.0"?>
@@ -282,6 +290,95 @@ def _save_msg(mail, cfg) -> str:
         return path
     except Exception:
         return ""
+
+
+def _entry_id(mail) -> str:
+    """Outlook EntryID - stable identity of the mail, the dedup key."""
+    try:
+        return str(mail.EntryID)
+    except Exception:
+        return ""
+
+
+def _spool_dir(cfg: dict) -> str:
+    return cfg.get("spool_dir") or cfg["msg_dir"]
+
+
+def _spool_path(cfg: dict, tenant: str) -> str:
+    d = _spool_dir(cfg)
+    return os.path.join(d, "journal_spool_%s.jsonl" % (tenant or "?").upper())
+
+
+def _spool_append(cfg: dict, tenant: str, row: dict) -> str:
+    """Queue a journal for a tenant whose client is not active."""
+    path = _spool_path(cfg, tenant)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    return path
+
+
+def _spool_flush(cfg: dict, tenant: str, app, addin) -> list:
+    """Write queued rows for the tenant that is now active. Ledger-checked, so
+    a row already journaled is dropped, never duplicated."""
+    path = _spool_path(cfg, tenant)
+    if not os.path.exists(path):
+        return []
+    rows, kept = [], []
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if line:
+                try:
+                    rows.append(json.loads(line))
+                except ValueError:
+                    pass
+    if not rows:
+        return []
+    out, survivors = [], []
+    for row in rows:
+        ok, line = addin._journal_payload(row, cfg, app)
+        (out if ok else survivors).append(line)
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            for row in survivors:
+                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+    return out
+
+
+def _journal_payload(row: dict, cfg: dict, app):
+    """Write one prepared journal request (from the spool) through COM."""
+    subject = str(row.get("subject") or "")[:60]
+    try:
+        datum = dt.datetime.fromisoformat(row["datum"])
+    except Exception:
+        datum = _utc_naive(dt.datetime.now())
+    if _dedup is not None and _dedup.seen_ledger(cfg, row["tenant"], row.get("entry_id", ""),
+                                                 row["richtung"]):
+        return True, "%s: bereits abgelegt (Spool)" % subject
+    if not row.get("adress_id"):
+        adress_id, _ = _find_address(app, str(row.get("email") or ""), str(row.get("name") or ""))
+        if adress_id is None:
+            return False, "%s: keine CRM-Adresse für %s" % (subject, row.get("email"))
+        row["adress_id"] = adress_id
+    existing = _dedup.seen_db(row["tenant"], row.get("adress_id"), str(row.get("subject") or ""), datum)
+    if existing:
+        return True, "%s: Journal existiert schon (%s)" % (subject, existing)
+    try:
+        guid = app.EMailKontaktAnlegen(int(row["adress_id"]), str(row.get("email") or ""),
+                                       str(row.get("subject") or "")[:160], row["richtung"],
+                                       str(row.get("body") or "")[:8000], int(cfg["id_status"]),
+                                       int(cfg["privat_kontakt"]), str(row.get("pfad") or ""),
+                                       datum, False)
+    except Exception as e:
+        return False, "%s: COM-Fehler %s" % (subject, str(e)[:160])
+    if not guid:
+        return False, "%s: EMailKontaktAnlegen ohne GUID" % subject
+    _dedup.record(cfg, row["tenant"], row.get("entry_id", ""), row["richtung"], guid,
+                  row["adress_id"], str(row.get("subject") or ""))
+    return True, "%s -> Adresse %s, Mandant %s, %s" % (subject, row["adress_id"], row["tenant"], guid)
 
 
 def _find_address(app, email: str, name: str):
@@ -495,17 +592,35 @@ class SelectLineJournalAddin:
         except Exception:
             pass
         want = _tenant_for(_mailbox_domain(mail), cfg)
-        app, err = _instance_for(want, cfg)
-        if app is None:
-            return False, "%s: %s" % (subject, err)
-        adress_id, matched = _find_address(app, sender, name)
-        if adress_id is None:
-            return False, "%s: keine CRM-Adresse für %s (Mandant %s)" % (
-                subject, sender or name, want)
         incoming = _is_incoming(mail)
         richtung = cfg["richtung_in"] if incoming else cfg["richtung_out"]
         stamp = mail.ReceivedTime if incoming else mail.SentOn
         datum = _utc_naive(stamp)
+        entry = _entry_id(mail)
+        if _dedup is not None and entry:
+            hit = _dedup.seen_ledger(cfg, want, entry, richtung)
+            if hit:
+                return True, "%s: bereits abgelegt (%s, %s)" % (
+                    subject, hit.get("guid") or "?", hit.get("ts", "")[:10])
+        app, err = _instance_for(want, cfg)
+        if app is None:
+            # Tenant client is not active: queue it, journal it when it is.
+            row = {"tenant": want, "entry_id": entry, "richtung": richtung,
+                   "subject": str(mail.Subject or "")[:160], "email": sender,
+                   "body": str(mail.Body or "")[:8000], "datum": datum.isoformat(),
+                   "pfad": _save_msg(mail, cfg) if cfg["save_msg"] else "",
+                   "adress_id": None}
+            path = _spool_append(cfg, want, row)
+            return True, "%s: vorgemerkt für %s (%s)" % (subject, want, path)
+        flushed = _spool_flush(cfg, want, app, self)
+        adress_id, matched = _find_address(app, sender, name)
+        if adress_id is None:
+            return False, "%s: keine CRM-Adresse für %s (Mandant %s)" % (
+                subject, sender or name, want)
+        if _dedup is not None:
+            existing = _dedup.seen_db(want, adress_id, str(mail.Subject or ""), datum)
+            if existing:
+                return True, "%s: Journal existiert schon (JOURNAL_ID %s)" % (subject, existing)
         body = str(mail.Body or "")[:8000]
         pfad = _save_msg(mail, cfg) if cfg["save_msg"] else ""
         if cfg["confirm"]:
@@ -523,7 +638,12 @@ class SelectLineJournalAddin:
             return False, "%s: COM-Fehler %s" % (subject, str(e)[:160])
         if not guid:
             return False, "%s: EMailKontaktAnlegen ohne GUID" % subject
-        return True, "%s -> Adresse %s, Mandant %s, %s" % (subject, adress_id, want, guid)
+        if _dedup is not None:
+            _dedup.record(cfg, want, entry, richtung, guid, adress_id, str(mail.Subject or ""))
+        line = "%s -> Adresse %s, Mandant %s, %s" % (subject, adress_id, want, guid)
+        if flushed:
+            line += "\n+ Spool %s: %s" % (want, "; ".join(flushed[:6]))
+        return True, line
 
 
 # ---- registration helpers --------------------------------------------------

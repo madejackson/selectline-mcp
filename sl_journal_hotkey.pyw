@@ -194,6 +194,188 @@ def _toast(title, text, warning=False):
         _trace("notify failed: %s" % str(e)[:200])
 
 
+# ---- auto journal on read ---------------------------------------------------
+# ItemEvents gives an instant trigger. The Outlook object model is apartment
+# affine: COM calls from this listener's thread raise RPC_E_CHANGED_MODE, so
+# events only flag the EntryID and the journal runs on a dedicated STA worker
+# thread (CoInitialize(STA) in its own thread = the apartment Outlook is in).
+READ_POLL_SECONDS = 25
+OPENED = set()
+READ_EVENT = None          # threading.Event, set by ItemRead
+READ_STATE_PATH = os.path.join(_log_dir(), "read_state.json")
+
+
+def _read_state_load():
+    try:
+        import json
+        with open(READ_STATE_PATH, encoding="utf-8") as fh:
+            return set(json.load(fh))
+    except Exception:
+        return set()
+
+
+def _read_state_save(ids):
+    try:
+        import json
+        os.makedirs(os.path.dirname(READ_STATE_PATH), exist_ok=True)
+        with open(READ_STATE_PATH, "w", encoding="utf-8") as fh:
+            json.dump(sorted(ids)[-4000:], fh)
+    except Exception as e:
+        _trace("read_state save: %s" % str(e)[:120])
+
+
+def _attach_events(outlook):
+    """Subscribe to read events on every inbox. No polling for the trigger."""
+    import win32com.client
+
+    class MailEvents:
+        _evlist_ = ["ItemRead"]
+
+        def ItemRead(self, item):
+            try:
+                OPENED.add(str(item.EntryID))
+                _trace("gelesen: %s" % str(item.Subject)[:60])
+                if READ_EVENT is not None:
+                    READ_EVENT.set()       # wake the worker: no polling
+            except Exception as e:
+                _trace("ItemRead: %s" % str(e)[:160])
+
+    attached = []
+    for store in outlook.Session.Stores:
+        try:
+            root = store.GetRootFolder()
+        except Exception:
+            continue
+        stack = [root]
+        while stack:
+            fld = stack.pop()
+            try:
+                name = str(fld.Name)
+            except Exception:
+                continue
+            if name.lower() in ("posteingang", "inbox"):
+                try:
+                    win32com.client.WithEvents(fld.Items, MailEvents)
+                    attached.append(str(fld.FolderPath))
+                except Exception as e:
+                    _trace("WithEvents %s: %s" % (name, str(e)[:120]))
+            else:
+                try:
+                    for sub in fld.Folders:
+                        stack.append(sub)
+                except Exception:
+                    pass
+    _trace("Events an %d Inbox(en) angehaengt" % len(attached))
+    return attached
+
+
+def _journal_ids(mod, outlook, ids):
+    """Journal the mails with these EntryIDs, on the caller's (STA) thread."""
+    cfg = mod._cfg()
+    addin = mod.SelectLineJournalAddin()
+    done, skipped = [], []
+    for mid in list(ids):
+        ids.discard(mid)
+        try:
+            mail = outlook.Session.GetItemFromID(mid)
+        except Exception:
+            continue                      # deleted / moved mail
+        if mail.Class != 43:
+            continue
+        _trace("auto-journal %s" % str(mail.Subject)[:60])
+        ok, line = addin._journal_one(mail, cfg)
+        (done if ok else skipped).append(line)
+        _trace("ergebnis: %s" % line[:200])
+    return done, skipped
+
+
+def _read_worker(ctx):
+    """STA worker. Blocked on READ_EVENT, so nothing polls: ItemRead wakes it,
+    journals, and it blocks again. One bounded catch-up at start for reads that
+    happened while this station was down."""
+    import pythoncom
+    pythoncom.CoInitialize(pythoncom.COINIT_APARTMENTTHREADED)
+    try:
+        ctx.mod = _module()
+        ctx.outlook = _outlook()
+        catchup = _sweep_unread(ctx, seed=not os.path.exists(READ_STATE_PATH))
+        if catchup:
+            OPENED |= catchup
+        _read_state_save(READ_SEEN)
+    except Exception as e:
+        _trace("catchup: %s" % str(e)[:200])
+    while True:
+        READ_EVENT.wait()
+        READ_EVENT.clear()
+        if not OPENED:
+            continue
+        try:
+            if ctx.outlook is None:
+                ctx.outlook = _outlook()
+            done, skipped = _journal_ids(ctx.mod, ctx.outlook, OPENED)
+            if done:
+                _toast("SelectLine Kontaktjournal",
+                       "Beim Gelesen abgelegt: %d\n%s" % (len(done), "\n".join(done[:6])))
+            if skipped:
+                _toast("SelectLine Kontaktjournal",
+                       "Beim Gelesen: %d uebersprungen\n%s"
+                       % (len(skipped), "\n".join(skipped[:6])), warning=True)
+            _read_state_save(READ_SEEN)
+        except Exception as e:
+            _trace("read worker: %s" % str(e)[:400])
+
+
+READ_SEEN = set()
+SWEEP_LIMIT = 40
+
+
+def _sweep_unread(ctx, seed=False):
+    """Read mails this station never journaled (it started after the read).
+
+    seed=True marks them as known without journaling - the first run must not
+    push the whole mailbox into SelectLine. Unread mail is never touched.
+    """
+    cfg = ctx.mod._cfg()
+    ids = set()
+    try:
+        for store in ctx.outlook.Session.Stores:
+            root = store.GetRootFolder()
+            stack = [root]
+            while stack:
+                fld = stack.pop()
+                try:
+                    name = str(fld.Name)
+                except Exception:
+                    continue
+                if name.lower() in ("posteingang", "inbox"):
+                    try:
+                        items = fld.Items
+                        n = min(items.Count, 300)
+                        for i in range(1, n + 1):
+                            m = items.Item(i)
+                            try:
+                                if m.Class == 43 and not m.UnRead:
+                                    eid = str(m.EntryID)
+                                    if eid not in READ_SEEN:
+                                        ids.add(eid)
+                            except Exception:
+                                continue
+                    except Exception:
+                        continue
+                else:
+                    stack.extend(list(fld.Folders))
+            if len(ids) > SWEEP_LIMIT:
+                break
+    except Exception as e:
+        _trace("sweep: %s" % str(e)[:200])
+    fresh = ids - READ_SEEN
+    READ_SEEN |= ids
+    if seed:
+        _trace("seed: %d gelesene Mail(s) als bekannt markiert, keine abgelegt" % len(ids))
+        return set()
+    return set(list(fresh)[:SWEEP_LIMIT])
+
+
 def _journal_selection(mod, outlook):
     cfg = mod._cfg()
     addin = mod.SelectLineJournalAddin()
@@ -328,8 +510,23 @@ def main_hotkey():
     k = bind(HK_STATUS, STATUS_COMBOS, "Status")
     if not j:
         raise SystemExit("Kein Hotkey fuer Journal verfuegbar")
+    ctx = Ctx()
+    ctx.mod = _module()
+    try:
+        ctx.outlook = _outlook()
+        cfg = ctx.mod._cfg()
+        if cfg.get("auto_read", True):
+            READ_SEEN |= _read_state_load()
+            global READ_EVENT
+            READ_EVENT = threading.Event()
+            _attach_events(ctx.outlook)
+            threading.Thread(target=_read_worker, args=(ctx,), daemon=True).start()
+            _trace("auto-journal beim Gelesen aktiv (Events + %ds Sweep)" % READ_POLL_SECONDS)
+    except Exception as e:
+        _trace("auto-read nicht aktiv: %s" % str(e)[:300])
     _toast("SelectLine Kontaktjournal",
-           "Hotkey aktiv: %s journalisiert die markierte Mail%s.\n\nListener pid=%s"
+           "Hotkey aktiv: %s journalisiert die markierte Mail%s.\n"
+           "Neu: Mail lesen -> Journal automatisch.\n\nListener pid=%s"
            % (j, ", %s = Mandanten-Status" % k if k else "", os.getpid()))
     win32gui.PumpMessages()
 
