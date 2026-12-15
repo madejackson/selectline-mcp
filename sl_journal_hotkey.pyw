@@ -1,25 +1,51 @@
 """SelectLine Kontaktjournal -- Hotkey-Client fuer Outlook.
 
-Strg+Alt+J journalt die aktuell in Outlook ausgewaehlte(n) E-Mail(s) in den
-passenden Mandanten. Kein COM-Add-in (Outlook C2R ladt Pywin32-In-Proc nicht),
-kein Admin, kein Terminal-Fenster (pythonw).
+Kein COM-Add-in: Outlook (Click-to-Run) ladt Pywin32-In-Proc nicht, und der
+SelectLine-Server ist nicht erreichbar. Dieser Client laeuft als pythonw
+(kein Konsolenfenster, kein Polling) und wartet blockierend auf Windows-
+Messages.
 
-    pythonw sl_journal_hotkey.pyw            # Hotkey-Listener (Blockiert in Windows-Messages)
-    python  sl_journal_hotkey.pyw --test     # journalt die aktuelle Auswahl einmal
+    Strg+Alt+J   journalt die in Outlook ausgewaehlte(n) E-Mail(s)
+    Strg+Alt+K   Status der Mandant-Instanzen
+
+    pythonw sl_journal_hotkey.pyw        # Hotkey-Listener
+    python  sl_journal_hotkey.pyw --test # einmal auf die aktuelle Auswahl
+    python  sl_journal_hotkey.pyw --run  # einmal, Ergebnis als Dialog
 """
 
+import os
 import sys
 import ctypes
-import ctypes.wintypes as wt
 
-MOD_ALT = 0x0001
+HK_JOURNAL = 1
+HK_STATUS = 2
 MOD_CONTROL = 0x0002
+MOD_ALT = 0x0001
 VK_J = 0x4A
-HOTKEY_ID = 0xBEEF
-
+VK_K = 0x4B
 WM_HOTKEY = 0x0400
 WM_DESTROY = 0x0002
-HKID = 0xBEEF
+
+
+def _here():
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def _addin():
+    if _here() not in sys.path:
+        sys.path.insert(0, _here())
+    import sl_outlook_addin_v2 as A
+    return A
+
+
+def _outlook():
+    import win32com.client as wc
+    return wc.GetObject("Outlook.Application")
+
+
+def _toast(title, text):
+    import win32api
+    win32api.MessageBox(0, text[:3000], title, 0x040)
 
 
 def _journal_selection(addin, outlook):
@@ -27,7 +53,7 @@ def _journal_selection(addin, outlook):
     try:
         sel = list(outlook.ActiveExplorer().Selection)
     except Exception as e:
-        return ["Keine Auswahl: %s" % str(e)[:200]], []
+        return [], ["Keine Auswahl: %s" % str(e)[:200]]
     mails = [m for m in sel if m.Class == 43]
     if not mails:
         return [], ["Keine E-Mail ausgewaehlt."]
@@ -38,62 +64,59 @@ def _journal_selection(addin, outlook):
     return done, skipped
 
 
-def _toast(title, text):
-    try:
-        import win32gui
-        win32gui.BalloonTipIcon_Info = 0
-        # Shell_NotifyIcon balloon needs a NOTIFYICON struct; use MessageBox fallback.
-        import win32api
-        win32api.MessageBox(0, text[:3000], title, 0x40)
-    except Exception:
-        pass
-
-
-def main_test():
-    sys.path.insert(0, __file__.rsplit("\\", 1)[0] if "\\" in __file__ else ".")
-    import sl_outlook_addin_v2 as A
-    import win32com.client as wc
-    outlook = wc.GetObject("Outlook.Application")
-    addin = A.SelectLineJournalAddin()
-    addin.application = outlook
-    done, skipped = _journal_selection(addin, outlook)
+def _report(done, skipped):
     text = "Abgelegt: %d\n%s" % (len(done), "\n".join(done[:15]))
     if skipped:
         text += "\n\nUebersprungen: %d\n%s" % (len(skipped), "\n".join(skipped[:15]))
-    print(text)
+    return text
+
+
+def _do_journal(ctx):
+    if ctx.addin is None:
+        ctx.addin = _addin()
+    if ctx.outlook is None:
+        ctx.outlook = _outlook()
+    done, skipped = _journal_selection(ctx.addin, ctx.outlook)
+    _toast("SelectLine Kontaktjournal", _report(done, skipped))
+
+
+def _do_status(ctx):
+    try:
+        if ctx.addin is None:
+            ctx.addin = _addin()
+        _toast("SelectLine Status", ctx.addin._status_lines(ctx.addin._cfg()))
+    except Exception as e:
+        _toast("SelectLine Status", "Fehler: %s" % str(e)[:400])
+
+
+def main_test():
+    A = _addin()
+    out = _outlook()
+    done, skipped = _journal_selection(A, out)
+    print(_report(done, skipped))
+
+
+def main_run():
+    A = _addin()
+    done, skipped = _journal_selection(A, _outlook())
+    _toast("SelectLine Kontaktjournal", _report(done, skipped))
+
+
+class Ctx:
+    addin = None
+    outlook = None
 
 
 def main_hotkey():
-    sys.path.insert(0, __file__.rsplit("\\", 1)[0] if "\\" in __file__ else ".")
-    import sl_outlook_addin_v2 as A
-    import win32com.client as wc
     import win32gui
-
-    class Ctx:
-        outlook = None
-        addin = None
-
-    def ensure():
-        if Ctx.outlook is None:
-            Ctx.outlook = wc.GetObject("Outlook.Application")
-            Ctx.addin = A.SelectLineJournalAddin()
-            Ctx.addin.application = Ctx.outlook
-
-    hwnd = win32gui.CreateWindowEx(0, "Message", "SelectLineJournalHotkey", 0,
-                                   0, 0, 0, 0, 0, 0, 0, 0)
-    if not ctypes.windll.user32.RegisterHotKey(hwnd, HOTKEY_ID,
-                                               MOD_CONTROL | MOD_ALT, VK_J):
-        raise SystemExit("RegisterHotKey fehlgeschlagen")
 
     def wnd_proc(hwnd, msg, wparam, lparam):
         if msg == WM_HOTKEY:
             try:
-                ensure()
-                done, skipped = _journal_selection(Ctx.addin, Ctx.outlook)
-                text = "Abgelegt: %d\n%s" % (len(done), "\n".join(done[:15]))
-                if skipped:
-                    text += "\n\nUebersprungen: %d\n%s" % (len(skipped), "\n".join(skipped[:15]))
-                _toast("SelectLine Kontaktjournal", text)
+                if wparam == HK_JOURNAL:
+                    _do_journal(Ctx)
+                elif wparam == HK_STATUS:
+                    _do_status(Ctx)
             except Exception as e:
                 _toast("SelectLine Kontaktjournal", "Fehler: %s" % str(e)[:500])
             return 0
@@ -102,43 +125,28 @@ def main_hotkey():
             return 0
         return win32gui.DefWindowProc(hwnd, msg, wparam, lparam)
 
-    wc.GetActiveObject  # noqa
-    win32gui.SetWindowLong(hwnd, win32gui.GWL_WNDPROC, wnd_proc)
+    wc = win32gui.WNDCLASS()
+    wc.lpfnWndProc = wnd_proc
+    wc.lpszClassName = "SelectLineJournalHotkey"
+    win32gui.RegisterClass(wc)
+    hwnd = win32gui.CreateWindow(wc.lpszClassName, "SelectLine", 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    u = ctypes.windll.user32
+    if not u.RegisterHotKey(hwnd, HK_JOURNAL, MOD_CONTROL | MOD_ALT, VK_J):
+        raise SystemExit("RegisterHotKey Strg+Alt+J fehlgeschlagen")
+    if not u.RegisterHotKey(hwnd, HK_STATUS, MOD_CONTROL | MOD_ALT, VK_K):
+        raise SystemExit("RegisterHotKey Strg+Alt+K fehlgeschlagen")
+    msg = ctypes.wintypes.MSG() if hasattr(ctypes, "wintypes") else None
+    import ctypes.wintypes as wt
     msg = wt.MSG()
     while win32gui.GetMessage(msg, 0, 0, 0) > 0:
         win32gui.TranslateMessage(msg)
         win32gui.DispatchMessage(msg)
 
 
-def main_run():
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    import sl_outlook_addin_v2 as A
-    import win32com.client as wc
-    import win32api
-    outlook = wc.GetObject("Outlook.Application")
-    addin = A.SelectLineJournalAddin()
-    addin.application = outlook
-    done, skipped = _journal_selection(addin, outlook)
-    text = "Abgelegt: %d\n%s" % (len(done), "\n".join(done[:15]))
-    if skipped:
-        text += "\n\nUebersprungen: %d\n%s" % (len(skipped), "\n".join(skipped[:15]))
-    win32api.MessageBox(0, text[:3000], "SelectLine Kontaktjournal", 0x40)
-
-
-def main_prime():
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    import sl_outlook_addin_v2 as A
-    cfg = A._cfg()
-    A._instance_for(cfg["default_tenant"], cfg)
-
-
 if __name__ == "__main__":
-    import os
     if "--test" in sys.argv:
         main_test()
     elif "--run" in sys.argv:
         main_run()
-    elif "--prime" in sys.argv:
-        main_prime()
     else:
         main_hotkey()
