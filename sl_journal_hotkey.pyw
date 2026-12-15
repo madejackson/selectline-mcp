@@ -129,13 +129,12 @@ def main_hotkey():
     wc.lpfnWndProc = wnd_proc
     wc.lpszClassName = "SelectLineJournalHotkey"
     win32gui.RegisterClass(wc)
-    hwnd = win32gui.CreateWindow(wc.lpszClassName, "SelectLine", 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    hwnd = win32gui.CreateWindow(wc.lpszClassName, "SelectLine", 0, 0, 0, 0, 0, 0, 0, None, None)
     u = ctypes.windll.user32
     if not u.RegisterHotKey(hwnd, HK_JOURNAL, MOD_CONTROL | MOD_ALT, VK_J):
         raise SystemExit("RegisterHotKey Strg+Alt+J fehlgeschlagen")
     if not u.RegisterHotKey(hwnd, HK_STATUS, MOD_CONTROL | MOD_ALT, VK_K):
         raise SystemExit("RegisterHotKey Strg+Alt+K fehlgeschlagen")
-    msg = ctypes.wintypes.MSG() if hasattr(ctypes, "wintypes") else None
     import ctypes.wintypes as wt
     msg = wt.MSG()
     while win32gui.GetMessage(msg, 0, 0, 0) > 0:
