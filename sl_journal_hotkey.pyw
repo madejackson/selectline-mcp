@@ -8,6 +8,9 @@ Messages.
     Strg+Alt+J   journalt die in Outlook ausgewaehlte(n) E-Mail(s)
     Strg+Alt+K   Status der Mandant-Instanzen
 
+Falls Strg+Alt+J/K von einer anderen Anwendung belegt sind, werden Fallbacks
+registriert (Strg+Alt+F9 / F11); der Start-Dialog nennt den aktiven Hotkey.
+
     pythonw sl_journal_hotkey.pyw        # Hotkey-Listener
     python  sl_journal_hotkey.pyw --test # einmal auf die aktuelle Auswahl
     python  sl_journal_hotkey.pyw --run  # einmal, Ergebnis als Dialog
@@ -15,16 +18,23 @@ Messages.
 
 import os
 import sys
+import time
 import ctypes
 
 HK_JOURNAL = 1
 HK_STATUS = 2
 MOD_CONTROL = 0x0002
 MOD_ALT = 0x0001
+MOD_NOREPEAT = 0x4000
 VK_J = 0x4A
 VK_K = 0x4B
 WM_HOTKEY = 0x0400
 WM_DESTROY = 0x0002
+
+# RegisterHotKey fails when another process owns the combination, so try
+# fallbacks in order; the first free one wins and is named in the toast.
+JOURNAL_COMBOS = [(VK_J, "Strg+Alt+J"), (0x78, "Strg+Alt+F9"), (0x79, "Strg+Alt+F10")]
+STATUS_COMBOS = [(VK_K, "Strg+Alt+K"), (0x7A, "Strg+Alt+F11")]
 
 
 def _here():
@@ -49,9 +59,33 @@ def _outlook():
         return obj
 
 
+def _log_dir():
+    d = os.path.join(os.path.expanduser("~"), "AppData", "Local", "SelectLineJournal")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _trace(text: str) -> None:
+    """Receipt trail in hotkey.log - proves whether WM_HOTKEY reached this
+    process. Without it a silent key is indistinguishable from a dead listener."""
+    try:
+        with open(os.path.join(_log_dir(), "hotkey.log"), "a", encoding="utf-8") as f:
+            f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), text))
+            f.flush()
+    except OSError:
+        pass
+
+
 def _toast(title, text):
-    import win32api
-    win32api.MessageBox(0, text[:3000], title, 0x040)
+    """Message box on its own daemon thread. MessageBox blocks, and blocking
+    the hotkey pump's thread would swallow the next keypress."""
+    import threading
+
+    def show():
+        u = ctypes.windll.user32
+        u.MessageBoxW(0, str(text)[:3000], title, 0x0040 | 0x0008)  # INFO | TOPMOST
+
+    threading.Thread(target=show, daemon=True).start()
 
 
 def _journal_selection(mod, outlook):
@@ -79,7 +113,7 @@ def _report(done, skipped):
 
 
 def _do_journal(ctx):
-    _trace("WM_HOTKEY journal")
+    _trace("WM_HOTKEY journal (id=%s)" % ctx.id)
     if ctx.mod is None:
         ctx.mod = _module()
     if ctx.outlook is None:
@@ -89,7 +123,7 @@ def _do_journal(ctx):
 
 
 def _do_status(ctx):
-    _trace("WM_HOTKEY status")
+    _trace("WM_HOTKEY status (id=%s)" % ctx.id)
     try:
         if ctx.mod is None:
             ctx.mod = _module()
@@ -111,6 +145,7 @@ def main_run():
 class Ctx:
     mod = None
     outlook = None
+    id = None
 
 
 def main_hotkey():
@@ -118,12 +153,14 @@ def main_hotkey():
 
     def wnd_proc(hwnd, msg, wparam, lparam):
         if msg == WM_HOTKEY:
+            Ctx.id = wparam
             try:
                 if wparam == HK_JOURNAL:
                     _do_journal(Ctx)
                 elif wparam == HK_STATUS:
                     _do_status(Ctx)
             except Exception as e:
+                _trace("fehler: %s" % str(e)[:400])
                 _toast("SelectLine Kontaktjournal", "Fehler: %s" % str(e)[:500])
             return 0
         if msg == WM_DESTROY:
@@ -137,25 +174,23 @@ def main_hotkey():
     win32gui.RegisterClass(wc)
     hwnd = win32gui.CreateWindow(wc.lpszClassName, "SelectLine", 0, 0, 0, 0, 0, 0, 0, None, None)
     u = ctypes.windll.user32
-    mod_norepeat = 0x4000
 
-    def bind(ids, label):
-        for vk, name in ids:
-            if u.RegisterHotKey(hwnd, ids[0][0], MOD_CONTROL | MOD_ALT | mod_norepeat, vk):
-                _trace("%s registriert (%s) hwnd=%s" % (label, name, hwnd))
+    def bind(hk_id, combos, label):
+        for vk, name in combos:
+            if u.RegisterHotKey(hwnd, hk_id, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, vk):
+                _trace("%s registriert: %s (hwnd=%s pid=%s)" % (label, name, hwnd, os.getpid()))
                 return name
-        _trace("%s: kein Hotkey frei (%s)" % (label, ", ".join(n for _, n in ids)))
+            _trace("%s: %s belegt (errno %s)" % (label, name, ctypes.GetLastError()))
+        _trace("%s: kein Hotkey frei" % label)
         return None
 
-    j = bind(JOURNAL_COMBOS, "Journal")
-    k = bind(STATUS_COMBOS, "Status")
+    j = bind(HK_JOURNAL, JOURNAL_COMBOS, "Journal")
+    k = bind(HK_STATUS, STATUS_COMBOS, "Status")
     if not j:
-        raise SystemExit("Kein Hotkey für Journal verfügbar")
+        raise SystemExit("Kein Hotkey fuer Journal verfuegbar")
     _toast("SelectLine Kontaktjournal",
-           "Hotkey %s\nStrg+Alt+J = journalisieren, Strg+Alt+K = Mandanten-Status." % j
-           if j != "Strg+Alt+J" else
-           "Hotkey aktiv: Strg+Alt+J journalisiert die markierte Mail, "
-           "Strg+Alt+K zeigt den Mandanten-Status.")
+           "Hotkey aktiv: %s journalisiert die markierte Mail%s.\n\nListener pid=%s"
+           % (j, ", %s = Mandanten-Status" % k if k else "", os.getpid()))
     win32gui.PumpMessages()
 
 
