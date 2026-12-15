@@ -469,6 +469,7 @@ BUSY = False
 
 
 def main_hotkey():
+    global READ_SEEN, READ_EVENT
     import win32gui
 
     def wnd_proc(hwnd, msg, wparam, lparam):
