@@ -31,11 +31,11 @@ def _here():
     return os.path.dirname(os.path.abspath(__file__))
 
 
-def _addin():
+def _module():
     if _here() not in sys.path:
         sys.path.insert(0, _here())
     import sl_outlook_addin_v2 as A
-    return A.SelectLineJournalAddin()
+    return A
 
 
 def _outlook():
@@ -54,8 +54,9 @@ def _toast(title, text):
     win32api.MessageBox(0, text[:3000], title, 0x040)
 
 
-def _journal_selection(addin, outlook):
-    cfg = addin._cfg()
+def _journal_selection(mod, outlook):
+    cfg = mod._cfg()
+    addin = mod.SelectLineJournalAddin()
     try:
         sel = list(outlook.ActiveExplorer().Selection)
     except Exception as e:
@@ -78,35 +79,35 @@ def _report(done, skipped):
 
 
 def _do_journal(ctx):
-    if ctx.addin is None:
-        ctx.addin = _addin()
+    if ctx.mod is None:
+        ctx.mod = _module()
     if ctx.outlook is None:
         ctx.outlook = _outlook()
-    done, skipped = _journal_selection(ctx.addin, ctx.outlook)
+    done, skipped = _journal_selection(ctx.mod, ctx.outlook)
     _toast("SelectLine Kontaktjournal", _report(done, skipped))
 
 
 def _do_status(ctx):
     try:
-        if ctx.addin is None:
-            ctx.addin = _addin()
-        _toast("SelectLine Status", ctx.addin._status_lines(ctx.addin._cfg()))
+        if ctx.mod is None:
+            ctx.mod = _module()
+        _toast("SelectLine Status", ctx.mod._status_lines(ctx.mod._cfg()))
     except Exception as e:
         _toast("SelectLine Status", "Fehler: %s" % str(e)[:400])
 
 
 def main_test():
-    done, skipped = _journal_selection(_addin(), _outlook())
+    done, skipped = _journal_selection(_module(), _outlook())
     print(_report(done, skipped))
 
 
 def main_run():
-    done, skipped = _journal_selection(_addin(), _outlook())
+    done, skipped = _journal_selection(_module(), _outlook())
     _toast("SelectLine Kontaktjournal", _report(done, skipped))
 
 
 class Ctx:
-    addin = None
+    mod = None
     outlook = None
 
 
