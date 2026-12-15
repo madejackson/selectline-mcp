@@ -252,6 +252,13 @@ def window_tenants() -> dict[int, str]:
     return found
 
 
+def _no_window() -> int:
+    """CREATE_NO_WINDOW, 0 on non-Windows. Stops console children (tasklist,
+    powershell, taskkill) from flashing a terminal window when this module
+    runs under pythonw."""
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
 def running_clients(exe_name: str = CLIENT_EXE_NAME) -> list[dict]:
     """Running client processes with their tenant (launch arg, else window title).
 
@@ -261,10 +268,10 @@ def running_clients(exe_name: str = CLIENT_EXE_NAME) -> list[dict]:
     the window title.
     """
     out = subprocess.run(
-        ["powershell", "-NoProfile", "-Command",
+        ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
          'Get-CimInstance Win32_Process -Filter "Name=\'%s\'" | '
          'ForEach-Object { "$($_.ProcessId)|$($_.CommandLine)" }' % exe_name],
-        capture_output=True, text=True).stdout
+        capture_output=True, text=True, creationflags=_no_window()).stdout
     titles = window_tenants()
     procs = []
     for line in out.splitlines():
@@ -287,7 +294,8 @@ def running_clients(exe_name: str = CLIENT_EXE_NAME) -> list[dict]:
 def client_pids(exe_name: str = CLIENT_EXE_NAME) -> list[int]:
     out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq %s" % exe_name,
                           "/FO", "CSV", "/NH"],
-                         capture_output=True, text=True).stdout
+                         capture_output=True, text=True,
+                         creationflags=_no_window()).stdout
     pids = []
     for line in out.splitlines():
         parts = line.split('","')
@@ -317,7 +325,8 @@ def launch(cfg: dict, alias: str) -> dict:
 
 def kill_pid(pid: int) -> bool:
     out = subprocess.run(["taskkill", "/PID", str(int(pid)), "/F"],
-                         capture_output=True, text=True)
+                         capture_output=True, text=True,
+                         creationflags=_no_window())
     return out.returncode == 0
 
 

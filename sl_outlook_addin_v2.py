@@ -335,6 +335,24 @@ def _spawn(want: str, cfg: dict):
                   "Instanz für %s im Client manuell einloggen." % (want, got, want))
 
 
+def _warm_instance(want: str, cfg: dict) -> None:
+    """Establish the connection for one tenant; failures only go to the log."""
+    app, err = _instance_for(want, cfg)
+    _log("%s: %s" % (want, err or "online (Benutzer %s)" % _safe(app, "Benutzer")))
+
+
+def _log(text: str) -> None:
+    """Append to the add-in log. No console, no child process - Outlook owns
+    the desktop; a spawned shell would flash a terminal window."""
+    path = os.path.join(cfg["msg_dir"], "addin.log")
+    try:
+        os.makedirs(cfg["msg_dir"], exist_ok=True)
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write("%s %s\n" % (dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), text))
+    except OSError:
+        pass
+
+
 def _instance_for(want: str, cfg: dict):
     """Live instance whose Mandant() == want, spawning one if needed."""
     want = want.upper()
@@ -389,7 +407,19 @@ class SelectLineJournalAddin:
         INSTANCES.clear()
 
     def OnStartupComplete(self, custom):
-        pass
+        """Warm the default tenant's connection when Outlook starts.
+
+        One-shot, in a worker thread so Outlook's startup is never blocked.
+        Exactly one tenant can own the COM session (activating the other closes
+        its client), so this primes tenants.json 'default' only. Journaling a
+        mail of a foreign tenant establishes that connection at that moment.
+        """
+        import threading
+
+        cfg = _cfg()
+        want = cfg["default_tenant"]
+        threading.Thread(target=_warm_instance, args=(want, cfg),
+                         daemon=True).start()
 
     def OnAddInsUpdate(self, custom):
         pass
