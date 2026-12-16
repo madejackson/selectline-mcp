@@ -327,7 +327,7 @@ def _read_worker(ctx):
     journals, and it blocks again. One bounded catch-up at start for reads that
     happened while this station was down."""
     import pythoncom
-    pythoncom.CoInitialize(pythoncom.COINIT_APARTMENTTHREADED)
+    pythoncom.CoInitializeEx(pythoncom.COINIT_APARTMENTTHREADED)
     _trace("read-worker start")
     # The catch-up sweep reads up to 300 items per folder; Outlook's object model
     # is apartment-affine, so that flood delays the ItemRead sinks. Attach first,
@@ -538,7 +538,7 @@ def _action_thread_target():
     """Single STA worker for panel actions (status text, selection, journals).
     Own Outlook object: the object model is apartment-affine."""
     import pythoncom
-    pythoncom.CoInitialize(pythoncom.COINIT_APARTMENTTHREADED)
+    pythoncom.CoInitializeEx(pythoncom.COINIT_APARTMENTTHREADED)
     _trace("action-thread start")
     try:
         Ctx.outlook = _outlook()
@@ -560,7 +560,7 @@ def _pump_thread(fn):
     def run():
         try:
             import pythoncom
-            pythoncom.CoInitialize(pythoncom.COINIT_APARTMENTTHREADED)
+            pythoncom.CoInitializeEx(pythoncom.COINIT_APARTMENTTHREADED)
             _trace("pump-thread %s start" % getattr(fn, "__name__", "?"))
             fn()
             _trace("pump-thread %s bereit" % getattr(fn, "__name__", "?"))
