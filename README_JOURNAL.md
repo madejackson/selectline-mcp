@@ -11,7 +11,7 @@ Geschrieben wird **nur über den COM-Connector** `XFakt.App`. SQL ist SELECT-onl
 | Auslöser | Wo | Mandant |
 |---|---|---|
 | Mail als gelesen markiert | nur `auto_mailboxes` (Sales/Support-Mailboxen) | nach Mailbox-Domain |
-| Ribbon-Button **SL ablegen** in Outlook | **jedes** Postfach, auch privat | nach Mailbox-Domain |
+| Tray-Icon-Menue **SL ablegen** | **jedes** Postfach, auch privat | nach Mailbox-Domain |
 | Strg+Alt+J (global) | **jedes** Postfach, auch privat | nach Mailbox-Domain |
 
 Der Button existiert auf Firmendrehern wie nb03 **nicht**: eigene COM-Add-Ins
@@ -26,10 +26,14 @@ sind dort nicht zugaessig. Gruende, alle nachgewiesen:
   ist nicht erreichbar (der gelistete "Microsoft VBA for Outlook Addin" ist nur
   der Host OUTLVBA.DLL). VBA-Makros sind auf diesem Client nicht ausfuehrbar.
 
-Ablage funktioniert ohne Outlook-Eingriff: Mail als gelesen markieren
-(Auto-Journal) oder manuell ueber das offizielle SelectLine-Add-In
-(`C:\Program Files (x86)\SelectLine\OutlookAddInAuftragCRM`, VSTO, signiert).
-Fuer einen echten Button: IT-Ticket, freigegebenes signiertes Add-In.
+Ablage ohne Outlook-Eingriff: Mail als gelesen markieren (Auto-Journal) und
+**Tray-Icon** in der Taskleiste - Linksklick zeigt den Status, Rechtsklick das
+Menue **SL ablegen** (Outlook-Auswahl, jedes Postfach), **Status anzeigen**,
+**Station beenden**. Das Icon ist gruen, orange wenn ein Spool Warteaufnahmen
+hat; der Tooltip nennt Auto-Mailboxen, Spool-Tiefe und Journal-Anzahl. Der
+Mandant kommt aus der Mailbox der Mail, geschrieben wird nur ueber COM
+(`XFakt.App`), SQL bleibt SELECT-only.
+ Fuer einen Button im Outlook-Band: IT-Ticket, signiertes freigegebenes Add-In.
 
 `sl_addin_tenant.json` steuert beides:
 
@@ -85,7 +89,7 @@ Ziel-Mandant starten, Python 3.12 (64-bit) mit pywin32.
 py -3.12 -m pip install pywin32
 
 # 2. Installer holen (SHA pinnt die Dateien - Reproducible)
-$sha = 'f6baa86400dd08cdac845ae00e8fd86b0f6d6f6b'
+$sha = '933fe396f53c0768b8170dcfb62160273dc47898'
 Invoke-WebRequest -UseBasicParsing `
   "https://raw.githubusercontent.com/madejackson/selectline-mcp/$sha/install_journal.py" `
   -OutFile "$env:LOCALAPPDATA\install_journal.py"

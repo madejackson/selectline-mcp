@@ -815,6 +815,151 @@ class Ctx:
 BUSY = False
 
 
+# ---- tray icon (status + manual journal) ------------------------------------
+TRAY_SIZE = 32
+TRAY_REFRESH_MS = 20000
+WM_TRAY = 0x0800
+NIF_MESSAGE, NIF_ICON, NIF_TIP = 0x1, 0x2, 0x4
+NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
+MF_STRING, MF_SEPARATOR = 0x0, 0x1
+TPM_RIGHTBUTTON = 0x2
+ID_TRAY_JOURNAL, ID_TRAY_STATUS, ID_TRAY_QUIT = 1, 2, 3
+
+
+def _tray_icon_path(kind: str) -> str:
+    return os.path.join(_log_dir(), "tray_%s.ico" % kind)
+
+
+def _draw_tray_icons() -> None:
+    """Two status icons drawn with PIL (green = idle, orange = spool waiting)."""
+    from PIL import Image, ImageDraw
+    for kind, rgb in (("ok", (46, 125, 50)), ("warn", (239, 108, 0))):
+        img = Image.new("RGBA", (TRAY_SIZE, TRAY_SIZE), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        d.ellipse((1, 1, TRAY_SIZE - 2, TRAY_SIZE - 2), fill=rgb + (255,),
+                  outline=(255, 255, 255, 255))
+        d.text((9, 9), "SL", fill=(255, 255, 255, 255))
+        img.save(_tray_icon_path(kind), "ICO")
+
+
+def _load_tray_icon(kind: str):
+    import win32con
+    import win32gui
+    path = _tray_icon_path(kind)
+    if not os.path.exists(path):
+        _draw_tray_icons()
+    return win32gui.LoadImage(path, win32con.IMAGE_ICON,
+                              win32con.LR_LOADFROMFILE | win32con.LR_DEFAULTSIZE)
+
+
+def _spool_total(cfg) -> int:
+    d = cfg.get("spool_dir") or cfg.get("msg_dir")
+    n = 0
+    for tenant in set(cfg["tenants"].values()) | {cfg["default_tenant"]}:
+        try:
+            with open(os.path.join(d, "journal_spool_%s.jsonl" % tenant),
+                      encoding="utf-8") as fh:
+                n += sum(1 for line in fh if line.strip())
+        except OSError:
+            pass
+    return n
+
+
+def _tray_tip(cfg) -> str:
+    """Tooltip: auto mailboxes, spool depth, journal count. No COM - a status
+    probe must not spawn a SelectLine client."""
+    d = cfg.get("spool_dir") or cfg.get("msg_dir")
+    try:
+        with open(os.path.join(d, "journal_ledger.jsonl"), encoding="utf-8") as fh:
+            done = sum(1 for line in fh if line.strip())
+    except OSError:
+        done = 0
+    spool = _spool_total(cfg)
+    return ("SelectLine Kontaktjournal (pid %s)\nAuto bei Gelesen: %s\n"
+            "Spool: %d   Journalisiert: %d\nRechtsklick: ablegen / Status / beenden"
+            % (os.getpid(), ", ".join(_auto_mailboxes(cfg)) or "alle Mailboxen",
+               spool, done))
+
+
+def _tray_manual(ctx):
+    """Menu action on the STA action thread (its own Outlook object)."""
+    if ctx.outlook is None:
+        ctx.outlook = _outlook()
+    done, skipped = _journal_selection(ctx.mod, ctx.outlook)
+    _toast("SelectLine Kontaktjournal", _report(done, skipped))
+
+
+def _tray_status(ctx):
+    _toast("SelectLine Kontaktjournal", _local_status(ctx.mod._cfg()))
+
+
+def _tray(ctx, stop, main_hwnd):
+    """Notification-area icon. Left click = status, right click = menu."""
+    import pythoncom
+    import win32con
+    import win32gui
+    pythoncom.CoInitializeEx(pythoncom.COINIT_APARTMENTTHREADED)
+
+    cfg = ctx.mod._cfg()
+    hicon = _load_tray_icon("warn" if _spool_total(cfg) > 0 else "ok")
+
+    def wnd_proc(hwnd, msg, wparam, lparam):
+        if msg == WM_TRAY:
+            if lparam in (win32con.WM_LBUTTONUP, win32con.WM_LBUTTONDBLCLK):
+                ACTION_Q.put(lambda: _tray_status(ctx))
+                return 0
+            if lparam == win32con.WM_RBUTTONUP:
+                menu = win32gui.CreatePopupMenu()
+                win32gui.AppendMenu(menu, MF_STRING, ID_TRAY_JOURNAL,
+                                    "SL ablegen (Outlook-Auswahl)")
+                win32gui.AppendMenu(menu, MF_STRING, ID_TRAY_STATUS,
+                                    "Status anzeigen")
+                win32gui.AppendMenu(menu, MF_SEPARATOR, 0, "")
+                win32gui.AppendMenu(menu, MF_STRING, ID_TRAY_QUIT,
+                                    "Station beenden")
+                win32gui.SetForegroundWindow(hwnd)
+                x, y = win32gui.GetCursorPos()
+                cmd = win32gui.TrackPopupMenu(menu, TPM_RIGHTBUTTON, x, y, 0, hwnd, None)
+                win32gui.DestroyMenu(menu)
+                if cmd == ID_TRAY_JOURNAL:
+                    ACTION_Q.put(lambda: _tray_manual(ctx))
+                elif cmd == ID_TRAY_STATUS:
+                    ACTION_Q.put(lambda: _tray_status(ctx))
+                elif cmd == ID_TRAY_QUIT:
+                    stop.set()
+                    win32gui.PostMessage(main_hwnd, WM_CLOSE, 0, 0)
+                return 0
+        if msg == WM_TIMER:
+            c = ctx.mod._cfg()
+            nid.hIcon = _load_tray_icon("warn" if _spool_total(c) > 0 else "ok")
+            nid.szTip = _tray_tip(c)
+            win32gui.Shell_NotifyIcon(NIM_MODIFY, nid)
+            return 0
+        if msg == WM_DESTROY:
+            win32gui.Shell_NotifyIcon(NIM_DELETE, nid)
+            win32gui.DestroyIcon(hicon)
+            win32gui.PostQuitMessage(0)
+            return 0
+        return win32gui.DefWindowProc(hwnd, msg, wparam, lparam)
+
+    wc = win32gui.WNDCLASS()
+    wc.lpfnWndProc = wnd_proc
+    wc.lpszClassName = "SelectLineJournalTray"
+    win32gui.RegisterClass(wc)
+    hwnd = win32gui.CreateWindow(wc.lpszClassName, "SelectLineTray", 0, 0, 0, 0, 0, 0, 0, None, None)
+
+    nid = win32gui.NOTIFYICONDATA()
+    nid.hWnd = hwnd
+    nid.uID = 1
+    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+    nid.uCallbackMessage = WM_TRAY
+    nid.hIcon = hicon
+    nid.szTip = _tray_tip(cfg)[:63]
+    win32gui.Shell_NotifyIcon(NIM_ADD, nid)
+    ctypes.windll.user32.SetTimer(hwnd, 1, TRAY_REFRESH_MS, 0)
+    _trace("tray-icon aktiv (pid=%s, tip=%s)" % (os.getpid(), _tray_tip(cfg).splitlines()[0]))
+
+
 def main_listener():
     """Window-less station: ribbon trigger + hotkeys + auto-read.
 
@@ -869,6 +1014,8 @@ def main_listener():
     READ_EVENT = threading.Event()
     stop = threading.Event()
     threading.Thread(target=_trigger_watcher, args=(ctx, stop), daemon=True).start()
+    threading.Thread(target=_action_thread_target, daemon=True).start()
+    _pump_thread(lambda: _tray(ctx, stop, hwnd))
     if cfg.get("auto_read", True):
         READ_SEEN |= _read_state_load()
         threading.Thread(target=_read_worker, args=(ctx,), daemon=True).start()
@@ -887,10 +1034,10 @@ def main_listener():
         _trace("auto-journal beim Gelesen aktiv (Events + %ds Sweep, Mailboxen: %s)"
                % (READ_POLL_SECONDS, ", ".join(_auto_mailboxes(cfg)) or "alle"))
     _toast("SelectLine Kontaktjournal",
-           "Station laeuft (pid %s).\nRibbon-Button 'SL ablegen' in Outlook, "
-           "Hotkey %s%s.\nAuto bei Gelesen: %s"
-           % (os.getpid(), j, ", %s = Status" % k if k else "",
-              ", ".join(_auto_mailboxes(cfg)) or "alle Mailboxen"))
+           "Station laeuft (pid %s).\nTray-Icon: Linksklick = Status, "
+           "Rechtsklick = ablegen / Status / beenden.\nHotkey %s.\n"
+           "Auto bei Gelesen: %s"
+           % (os.getpid(), j, ", ".join(_auto_mailboxes(cfg)) or "alle Mailboxen"))
     win32gui.PumpMessages()
 
 

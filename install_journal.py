@@ -83,9 +83,9 @@ def main() -> int:
 
     print("\nnext steps")
     print("  1. put the SelectLine user/password into %s" % SECRETS)
-    print('  2. Ribbon-Button: nicht installiert. Auf diesem Firmendrechner sind')
-    print('     eigene COM-Add-Ins nicht zugaessig (Cynet-EDR, GPO adminsecuritymode,')
-    print('     VBA-Engine fehlt). Button = offizielle SelectLine-Route, siehe README.')
+    print('  2. Tray-Icon: Linksklick = Status, Rechtsklick = "SL ablegen" /')
+    print('     Status / beenden. Eigene Outlook-Add-Ins sind auf Firmendrehern')
+    print('     nicht zugaessig (EDR, GPO, fehlende VBA-Engine) - siehe README.')
     print("     (sets AccessVBOM; restart Outlook, run it again, then add the")
     print("      macro SelectLineJournal.SelectLineAblegen to the ribbon)")
     print("  3. check sl_addin_tenant.json (auto_mailboxes, tenants)")
