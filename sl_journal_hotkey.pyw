@@ -198,6 +198,52 @@ def _toast(title, text, warning=False):
         _trace("notify failed: %s" % str(e)[:200])
 
 
+# ---- ribbon trigger ---------------------------------------------------------
+# Outlook (Click-to-Run) cannot load an in-proc Python add-in, so the ribbon
+# button is a VBA macro (SelectLineJournal.bas) that drops the selected
+# EntryIDs into this file. The watcher below journals them. One window per
+# click, no dialog: Strg+Alt+J stays as a global hotkey.
+TRIGGER_NAME = "journal_trigger.json"
+
+
+def _trigger_path(cfg):
+    return os.path.join(cfg.get("spool_dir") or cfg.get("msg_dir"), TRIGGER_NAME)
+
+
+def _trigger_watcher(ctx, stop):
+    """Poll the trigger file; journal whatever the macro listed."""
+    import pythoncom
+    pythoncom.CoInitializeEx(pythoncom.COINIT_APARTMENTTHREADED)
+    global OPENED
+    seen_ts = 0
+    _trace("trigger-watcher start")
+    while not stop.is_set():
+        path = _trigger_path(ctx.mod._cfg())
+        try:
+            with open(path, encoding="utf-8") as fh:
+                row = json.load(fh)
+        except Exception:
+            time.sleep(TRIGGER_POLL_SECONDS)
+            continue
+        ts = float(row.get("ts") or 0)
+        if ts <= seen_ts:
+            time.sleep(TRIGGER_POLL_SECONDS)
+            continue
+        seen_ts = ts
+        ids = [str(x) for x in row.get("ids", [])]
+        _trace("trigger: %s %s" % (row.get("source", "?"), str(row)[:120]))
+        try:
+            if ctx.outlook is None:
+                ctx.outlook = _outlook()
+            done, skipped = _journal_ids(ctx.mod, ctx.outlook, set(ids))
+            _toast("SelectLine Kontaktjournal", _report(done, skipped))
+        except Exception as e:
+            _trace("trigger: %s" % str(e)[:300])
+        time.sleep(TRIGGER_POLL_SECONDS)
+
+
+TRIGGER_POLL_SECONDS = 1.0
+
 # ---- auto journal on read ---------------------------------------------------
 # ItemEvents gives an instant trigger. The Outlook object model is apartment
 # affine: COM calls from this listener's thread raise RPC_E_CHANGED_MODE, so
@@ -677,6 +723,8 @@ def main_panel():
     cfg = ctx.mod._cfg()
 
     threading.Thread(target=_action_thread_target, daemon=True).start()
+    stop = threading.Event()
+    threading.Thread(target=_trigger_watcher, args=(ctx, stop), daemon=True).start()
 
     def events():
         """ItemRead sinks must live in their own apartment: an Outlook object
@@ -745,7 +793,12 @@ class Ctx:
 BUSY = False
 
 
-def main_hotkey():
+def main_listener():
+    """Window-less station: ribbon trigger + hotkeys + auto-read.
+
+    The ribbon button lives in Outlook's own menu (VBA macro), so there is no
+    extra window to keep on screen. Strg+Alt+J still works globally.
+    """
     global READ_SEEN, READ_EVENT
     import win32gui
 
@@ -790,23 +843,29 @@ def main_hotkey():
         raise SystemExit("Kein Hotkey fuer Journal verfuegbar")
     ctx = Ctx()
     ctx.mod = _module()
+    cfg = ctx.mod._cfg()
+    READ_EVENT = threading.Event()
+    stop = threading.Event()
+    threading.Thread(target=_trigger_watcher, args=(ctx, stop), daemon=True).start()
     try:
         ctx.outlook = _outlook()
-        cfg = ctx.mod._cfg()
         if cfg.get("auto_read", True):
             READ_SEEN |= _read_state_load()
-            global READ_EVENT
             READ_EVENT = threading.Event()
-            _attach_events(ctx.outlook)
             threading.Thread(target=_read_worker, args=(ctx,), daemon=True).start()
-            _trace("auto-journal beim Gelesen aktiv (Events + %ds Sweep)" % READ_POLL_SECONDS)
+            _trace("auto-journal beim Gelesen aktiv (Events + %ds Sweep, Mailboxen: %s)"
+                   % (READ_POLL_SECONDS, ", ".join(_auto_mailboxes(cfg)) or "alle"))
     except Exception as e:
         _trace("auto-read nicht aktiv: %s" % str(e)[:300])
     _toast("SelectLine Kontaktjournal",
-           "Hotkey aktiv: %s journalisiert die markierte Mail%s.\n"
-           "Neu: Mail lesen -> Journal automatisch.\n\nListener pid=%s"
-           % (j, ", %s = Mandanten-Status" % k if k else "", os.getpid()))
+           "Station laeuft (pid %s).\nRibbon-Button 'SL ablegen' in Outlook, "
+           "Hotkey %s%s.\nAuto bei Gelesen: %s"
+           % (os.getpid(), j, ", %s = Status" % k if k else "",
+              ", ".join(_auto_mailboxes(cfg)) or "alle Mailboxen"))
     win32gui.PumpMessages()
+
+
+main_hotkey = main_listener
 
 
 def _crash_log(exc):
@@ -829,9 +888,11 @@ if __name__ == "__main__":
         main_panel()
     elif "--hotkey" in sys.argv:
         main_hotkey()
+    elif "--panel" in sys.argv:
+        main_panel()
     else:
         try:
-            main_panel()
+            main_listener()
         except SystemExit:
             raise
         except Exception as e:
