@@ -933,10 +933,10 @@ def _tray(ctx, stop, main_hwnd):
             c = ctx.mod._cfg()
             nid.hIcon = _load_tray_icon("warn" if _spool_total(c) > 0 else "ok")
             nid.szTip = _tray_tip(c)
-            win32gui.Shell_NotifyIcon(NIM_MODIFY, nid)
+            shell32.Shell_NotifyIconW(NIM_MODIFY, ctypes.byref(nid))
             return 0
         if msg == WM_DESTROY:
-            win32gui.Shell_NotifyIcon(NIM_DELETE, nid)
+            shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
             win32gui.DestroyIcon(hicon)
             win32gui.PostQuitMessage(0)
             return 0
@@ -948,14 +948,23 @@ def _tray(ctx, stop, main_hwnd):
     win32gui.RegisterClass(wc)
     hwnd = win32gui.CreateWindow(wc.lpszClassName, "SelectLineTray", 0, 0, 0, 0, 0, 0, 0, None, None)
 
-    nid = win32gui.NOTIFYICONDATA()
+    class NID(ctypes.Structure):
+        _fields_ = [("cbSize", ctypes.c_uint32), ("hWnd", ctypes.c_void_p),
+                    ("uID", ctypes.c_uint32), ("uFlags", ctypes.c_uint32),
+                    ("uCallbackMessage", ctypes.c_uint32),
+                    ("hIcon", ctypes.c_void_p),
+                    ("szTip", ctypes.c_wchar * 64)]
+
+    nid = NID()
+    nid.cbSize = ctypes.sizeof(NID)
     nid.hWnd = hwnd
     nid.uID = 1
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
     nid.uCallbackMessage = WM_TRAY
     nid.hIcon = hicon
     nid.szTip = _tray_tip(cfg)[:63]
-    win32gui.Shell_NotifyIcon(NIM_ADD, nid)
+    shell32 = ctypes.windll.shell32
+    shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid))
     ctypes.windll.user32.SetTimer(hwnd, 1, TRAY_REFRESH_MS, 0)
     _trace("tray-icon aktiv (pid=%s, tip=%s)" % (os.getpid(), _tray_tip(cfg).splitlines()[0]))
 
