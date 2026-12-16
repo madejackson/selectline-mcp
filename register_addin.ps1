@@ -5,16 +5,18 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File register_addin.ps1 -Verify
 #   powershell -NoProfile -ExecutionPolicy Bypass -File register_addin.ps1 -Uninstall
 #
-# Was passiert:
-#  1. sign-Key erzeugen (sljournal.snk, pro Client ein eigener Key).
-#  2. SelectLineJournalAddin.cs mit csc.exe + /keyfile kompilieren -> strong
-#     named Assembly. Ohne PublicKeyToken ignoriert die CLR den Registry-
-#     'Codebase'-Wert, Outlook kann nicht aktivieren und setzt LoadBehavior=2.
-#  3. Managed-COM-Registrierung in HKCU\Software\Classes (kein regasm, kein HKLM).
-#  4. Outlook\AddIns\Eintrag: LoadBehavior=3 + Load=3 + Enabled=1 (wie das
-#     offizielle SelectLine-Add-In).
-#  5. Outlook beenden und neu starten -> Band-Tab 'SelectLine', Button
-#     'SL ablegen' (in die Schnellzugriffleiste: Rechtsklick -> Ganz oben).
+# Ablauf:
+#  1. Sign-Key sljournal.snk erzeugen (bleibt lokal auf diesem Client).
+#  2. SelectLineJournalAddin.cs mit csc.exe + /keyfile kompilieren. Die
+#     Assembly muss strong-named sein: ohne PublicKeyToken ignoriert Fusion den
+#     Registry-Wert 'Codebase', die CLR kann die DLL nicht finden, Outlook
+#     setzt LoadBehavior=2 und lädt nichts.
+#  3. PublicKeyToken aus der fertigen DLL lesen und fuer die Registrierung
+#     verwenden.
+#  4. Managed-COM-Registrierung in HKCU\Software\Classes (kein regasm, kein HKLM).
+#  5. Outlook\AddIns\Eintrag: LoadBehavior=3, Load=3, Enabled=1.
+#  6. Outlook beenden und neu starten -> Band-Tab 'SelectLine', Button
+#     'SL ablegen' (Schnellzugriffleiste: Rechtsklick -> Ganz oben hinzufuegen).
 param(
     [switch]$Uninstall,
     [switch]$Verify
@@ -42,21 +44,11 @@ if ($Uninstall) {
     exit 0
 }
 
-function Get-PublicKeyToken([byte[]]$keyBlob) {
-    $kp = New-Object System.Reflection.StrongNameKeyPair($keyBlob)
-    $pk = $kp.GetPublicKey()
-    $sha = [System.Security.Cryptography.SHA1]::Create().ComputeHash($pk)
-    $tok = $sha[($sha.Length - 8)..0]
-    -join ($tok | ForEach-Object { $_.ToString('x2') })
-}
-
 if ($Verify) {
     "dll      : $(Test-Path $Dll)  $(if (Test-Path $Dll) { (Get-Item $Dll).Length } else { '-' }) bytes"
     "snk      : $(Test-Path $Snk)"
     if (Test-Path $Dll) {
-        $asm = [System.Reflection.Assembly]::LoadFile($Dll)
-        "name     : $($asm.FullName)"
-        "gac      : $($asm.GACVersion)"
+        "name     : $([System.Reflection.AssemblyName]::GetAssemblyName($Dll).FullName)"
     }
     "clsid    : $(Test-Path $clsidKey)"
     "inproc   : $(Test-Path $inprocKey)"
@@ -77,7 +69,6 @@ if (-not (Test-Path $Src)) {
     throw 'SelectLineJournalAddin.cs nicht gefunden - zuerst aus dem Repo laden (siehe README_JOURNAL.md)'
 }
 
-# Sign-Key pro Client (Private Key bleibt lokal, der Key wird nicht geteilt).
 if (-not (Test-Path $Snk)) {
     $cp = New-Object System.Security.Cryptography.CspParameters
     $cp.Flags = [System.Security.Cryptography.CspProviderFlags]::UseArchivableKey
@@ -85,8 +76,6 @@ if (-not (Test-Path $Snk)) {
     [System.IO.File]::WriteAllBytes($Snk, $csp.ExportCspBlob($true))
     Write-Host "sign-Key erzeugt: $Snk"
 }
-$token = Get-PublicKeyToken ([System.IO.File]::ReadAllBytes($Snk))
-Write-Host "PublicKeyToken: $token"
 
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 if (-not (Test-Path $csc)) {
@@ -99,11 +88,13 @@ Write-Host "kompiliere $Src"
 if ($LASTEXITCODE -ne 0) { throw "csc fehlgeschlagen ($LASTEXITCODE)" }
 Write-Host "DLL: $Dll $((Get-Item $Dll).Length) bytes"
 
-$Assembly = "SelectLineJournalAddin, Version=1.0.0.0, Culture=neutral, PublicKeyToken=$token"
+$asmName = [System.Reflection.AssemblyName]::GetAssemblyName($Dll)
+$tokBytes = $asmName.GetPublicKeyToken()
+if (-not $tokBytes -or $tokBytes.Count -eq 0) { throw "Assembly ist nicht strong-named (keyfile ignored?)" }
+$token = ($tokBytes | ForEach-Object { $_.ToString('x2') }) -join ''
+$Assembly = "SelectLineJournalAddin, Version=$($asmName.Version), Culture=neutral, PublicKeyToken=$token"
+Write-Host "PublicKeyToken: $token"
 
-# Managed-COM-Registrierung, pro Benutzer. mscoree.dll uebernimmt die
-# CLR-Aktivierung; Class/Assembly/RuntimeVersion/Codebase gehoeren in
-# InprocServer32 (so wie regasm sie schreibt).
 New-Item -Path $clsidKey -Force | Out-Null
 Set-ItemProperty -Path $clsidKey -Name '(default)' -Value $ProgId
 Set-ItemProperty -Path $clsidKey -Name 'Managed' -Value '1'
