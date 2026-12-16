@@ -11,7 +11,27 @@ Geschrieben wird **nur über den COM-Connector** `XFakt.App`. SQL ist SELECT-onl
 | Auslöser | Wo | Mandant |
 |---|---|---|
 | Mail als gelesen markiert | nur `auto_mailboxes` (Sales/Support-Mailboxen) | nach Mailbox-Domain |
-| Panel-Button / Strg+Alt+J | **jedes** Postfach, auch privat | nach Mailbox-Domain |
+| Ribbon-Button **SL ablegen** in Outlook | **jedes** Postfach, auch privat | nach Mailbox-Domain |
+| Strg+Alt+J (global) | **jedes** Postfach, auch privat | nach Mailbox-Domain |
+
+Der Button ist ein **VBA-Makro** in Outlook (`SelectLineJournal.bas`): es
+schreibt die EntryIDs der Auswahl nach
+`%LOCALAPPDATA%\SelectLineJournal\journal_trigger.json`. Die Station
+(`sl_journal_hotkey.pyw`, ohne Fenster) liest die Datei und legt ab. Ein eigenes
+Panel-Fenster gibt es nicht mehr; `--panel` startet es bei Bedarf zusätzlich.
+
+Button ans Band / in den Schnellschritt:
+
+```powershell
+# Makro importieren (einmal pro Client, Outlook offen)
+py -3.12 -X utf8 "$env:LOCALAPPDATA\SelectLineJournalin\install_vba.py"
+```
+
+Das setzt `AccessVBOM=1`. **Outlook beenden und neu starten**, dann
+`install_vba.py` erneut laufen lassen (VBE ist vorher nicht erreichbar).
+Anschliessend: Rechtsklick auf das Band → **Ganz oben** → **Weitere Befehle…** →
+Kategorie **Makros** → `SelectLineJournal.SelectLineAblegen` → **Hinzufügen**.
+Der Makro-Sicherheitshinweis von Outlook beim ersten Klick bestätigen.
 
 `sl_addin_tenant.json` steuert beides:
 
@@ -54,6 +74,8 @@ Geschrieben wird **nur über den COM-Connector** `XFakt.App`. SQL ist SELECT-onl
 | `sl_addin_tenant.json` | Routing/Auto-Konfiguration |
 | `tenants.json` | Mandant ↔ DB ↔ Mailbox, Launch-Args |
 | `install_journal.py` | Installer für andere Clients |
+| `SelectLineJournal.bas` | VBA-Makro: Ribbon-Button (Schreibtrigger) |
+| `install_vba.py` | Makro in Outlook importieren + AccessVBOM setzen |
 | `secrets.env` | SelectLine-Benutzer/Passwort (nicht im Repo) |
 
 ## Installation auf einem anderen Client
@@ -85,7 +107,8 @@ py -3.12 -X utf8 "$env:LOCALAPPDATA\SelectLineJournal\bin\sl_journal_hotkey.pyw"
 ```
 
 `--test` journalt die aktuell in Outlook markierte Mail und druckt das Ergebnis.
-Danach: Abmelden/Anmelden → Panel erscheint oben rechts, Toast "Panel aktiv".
+Danach: Abmelden/Anmelden → Toast "Station laeuft". Den Button ins Band stellen
+siehe oben (Makro importieren, Outlook neu starten, ans Band hinzufügen).
 
 **Wichtig:** Autostart läuft über das Startmenü-Verzeichnis
 (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\SelectLineJournal.lnk`).
@@ -113,7 +136,9 @@ dort nutzt der Client zusätzlich `sl_com_mcp.py` (MCP-Server) und
 
 | Symptom | Ursache / Fix |
 |---|---|
-| Panel/Toast unsichtbar | vom Dienst aus gestartet → über Startmenü-Verknüpfung starten |
+| Station startet ohne Toast | vom Dienst aus gestartet → über Startmenü-Verknüpfung starten |
+| `VBE nicht erreichbar` im Installer | AccessVBOM wird beim Start gelesen → Outlook beenden, neu starten, Installer erneut |
+| Ribbon-Button tut nichts, Station loggt nichts | Makrosicherheit: Outlook-Frage "Makros aktivieren" bestätigen |
 | "0 Inboxen" / `AttributeError` auf Outlook-Objekten | korrupter pywintypes-Cache: `%LOCALAPPDATA%\Temp\gen_py` löschen, Station neu starten |
 | Hotkey tot | Combo belegt → Fallback Strg+Alt+F9/F11; `hotkey.log` nennt den aktiven Combo |
 | Mail geht in den Spool | Ziel-Mandant nicht aktiv → SelectLine-Client mit `M:<MANDANT>` starten, dann flushen (`sl_flush_spool`). laufen **beide** Mandanten gleichzeitig, ist der zweite über COM nicht erreichbar |
