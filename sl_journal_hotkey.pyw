@@ -19,6 +19,7 @@ registriert (Strg+Alt+F9 / F11); der Start-Dialog nennt den aktiven Hotkey.
 import os
 import sys
 import time
+import queue
 import ctypes
 import threading
 import win32gui
@@ -224,9 +225,24 @@ def _read_state_save(ids):
         _trace("read_state save: %s" % str(e)[:120])
 
 
+def _auto_mailboxes(cfg) -> list:
+    """Store SMTP addresses that journal automatically. Empty list = every store."""
+    return [str(x).strip().lower() for x in cfg.get("auto_mailboxes", []) if str(x).strip()]
+
+
+def _store_is_auto(root_name: str, auto: list) -> bool:
+    """A store's root folder is named with its SMTP address (e.g.
+    'sales@thermokon.ch'), which is what the tenant map keys on."""
+    if not auto:
+        return True
+    low = str(root_name).strip().lower()
+    return low in auto
+
+
 def _attach_events(outlook):
-    """Subscribe to read events on every inbox. No polling for the trigger."""
+    """Subscribe to read events on the configured inboxes. No polling for the trigger."""
     import win32com.client
+    auto = _auto_mailboxes(_module()._cfg())
 
     class MailEvents:
         _evlist_ = ["ItemRead"]
@@ -244,7 +260,11 @@ def _attach_events(outlook):
     for store in outlook.Session.Stores:
         try:
             root = store.GetRootFolder()
+            store_name = str(root.Name)
         except Exception:
+            continue
+        if not _store_is_auto(store_name, auto):
+            _trace("events uebersprungen: %s (nicht in auto_mailboxes)" % store_name[:40])
             continue
         stack = [root]
         while stack:
@@ -336,10 +356,13 @@ def _sweep_unread(ctx, seed=False):
     push the whole mailbox into SelectLine. Unread mail is never touched.
     """
     cfg = ctx.mod._cfg()
+    auto = _auto_mailboxes(cfg)
     ids = set()
     try:
         for store in ctx.outlook.Session.Stores:
             root = store.GetRootFolder()
+            if not _store_is_auto(str(root.Name), auto):
+                continue
             stack = [root]
             while stack:
                 fld = stack.pop()
@@ -376,16 +399,39 @@ def _sweep_unread(ctx, seed=False):
     return set(list(fresh)[:SWEEP_LIMIT])
 
 
-def _journal_selection(mod, outlook):
-    cfg = mod._cfg()
-    addin = mod.SelectLineJournalAddin()
+def _selected_ids(outlook):
+    """EntryIDs of the current Explorer selection, as strings."""
     try:
         sel = list(outlook.ActiveExplorer().Selection)
-    except Exception as e:
-        return [], ["Keine Auswahl: %s" % str(e)[:200]]
-    mails = [m for m in sel if m.Class == 43]
-    if not mails:
-        return [], ["Keine E-Mail ausgewaehlt."]
+    except Exception:
+        return []
+    return [str(m.EntryID) for m in sel if m.Class == 43]
+
+
+def _journal_ids_async(ids) -> int:
+    """Hand EntryIDs to the STA read worker (it owns the COM apartment). The
+    manual button uses this, so no COM call happens on the UI thread."""
+    n = 0
+    for eid in ids:
+        if eid and eid not in OPENED:
+            OPENED.add(eid)
+            n += 1
+    if n and READ_EVENT is not None:
+        READ_EVENT.set()
+    return n
+
+
+def _journal_selection(mod, outlook, mails=None):
+    cfg = mod._cfg()
+    addin = mod.SelectLineJournalAddin()
+    if mails is None:
+        try:
+            sel = list(outlook.ActiveExplorer().Selection)
+        except Exception as e:
+            return [], ["Keine Auswahl: %s" % str(e)[:200]]
+        mails = [m for m in sel if m.Class == 43]
+        if not mails:
+            return [], ["Keine E-Mail ausgewaehlt."]
     _trace("Auswahl: %d Mail(s), %s" % (len(mails), "; ".join(str(m.Subject)[:40] for m in mails)))
     done, skipped = [], []
     for mail in mails:
@@ -457,6 +503,162 @@ def main_test():
 def main_run():
     done, skipped = _journal_selection(_module(), _outlook())
     _toast("SelectLine Kontaktjournal", _report(done, skipped))
+
+
+# ---- manual panel -----------------------------------------------------------
+# A small always-on-top window: one button journals whatever is selected in
+# Outlook, from ANY mailbox (personal inbox included). The read-trigger stays
+# restricted to cfg["auto_mailboxes"]; manual is deliberately unrestricted.
+# Tk owns the main thread. COM work runs on ONE STA action thread so the panel
+# never blocks while a SelectLine client logs in.
+
+PANEL_REFRESH_MS = 20000
+ACTION_Q = queue.Queue()
+
+
+def _action_thread_target():
+    """Single STA worker for panel actions (status text, selection, journals)."""
+    import pythoncom
+    pythoncom.CoInitialize(pythoncom.COINIT_APARTMENTTHREADED)
+    while True:
+        fn = ACTION_Q.get()
+        try:
+            fn()
+        except Exception as e:
+            _trace("panel-action: %s" % str(e)[:300])
+            _panel_state["text"] = "Fehler: %s" % str(e)[:300]
+
+
+def _pump_thread(fn):
+    """Thread with its own Win32 message pump (RegisterHotKey / WithEvents are
+    per-thread and need dispatching)."""
+    def run():
+        import pythoncom
+        pythoncom.CoInitialize(pythoncom.COINIT_APARTMENTTHREADED)
+        fn()
+        msg = ctypes.wintypes.MSG()
+        u = ctypes.windll.user32
+        while u.GetMessageW(ctypes.byref(msg), 0, 0, 0) > 0:
+            u.TranslateMessage(ctypes.byref(msg))
+            u.DispatchMessageW(ctypes.byref(msg))
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    return t
+
+
+def _hotkey_window(ctx, label_cb):
+    """Runs on a pumping thread: window + hotkeys, reports the bound combo."""
+    import win32gui
+    u = ctypes.windll.user32
+
+    def wnd_proc(hwnd, msg, wparam, lparam):
+        if msg == WM_HOTKEY:
+            if wparam == HK_JOURNAL:
+                _do_journal(ctx)
+            elif wparam == HK_STATUS:
+                _do_status(ctx)
+            return 0
+        return win32gui.DefWindowProc(hwnd, msg, wparam, lparam)
+
+    wc = win32gui.WNDCLASS()
+    wc.lpfnWndProc = wnd_proc
+    wc.lpszClassName = "SelectLineJournalHotkey"
+    win32gui.RegisterClass(wc)
+    hwnd = win32gui.CreateWindow(wc.lpszClassName, "SelectLine", 0, 0, 0, 0, 0, 0, 0, None, None)
+    ctx.hwnd = hwnd
+    bound = []
+    for hk_id, combos in ((HK_JOURNAL, JOURNAL_COMBOS), (HK_STATUS, STATUS_COMBOS)):
+        for vk, name in combos:
+            if u.RegisterHotKey(hwnd, hk_id, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, vk):
+                _trace("%s registriert (panel pid=%s)" % (name, os.getpid()))
+                bound.append((hk_id, name))
+                break
+            _trace("%s belegt (errno %s)" % (name, ctypes.GetLastError()))
+    label_cb(bound)
+
+
+def _panel_manual(ctx):
+    """Button press (on the STA action thread): journal Outlook's selection."""
+    if ctx.outlook is None:
+        ctx.outlook = _outlook()
+    ids = _selected_ids(ctx.outlook)
+    if not ids:
+        _panel_state["text"] = "Keine Mail in Outlook ausgewaehlt."
+        return
+    done, skipped = _journal_selection(ctx.mod, ctx.outlook)
+    _panel_state["text"] = _report(done, skipped)
+
+
+def _panel_status(ctx):
+    """Mandant status + current selection (on the STA action thread)."""
+    if ctx.outlook is None:
+        ctx.outlook = _outlook()
+    lines = ctx.mod._status_lines(ctx.mod._cfg())
+    sel = len(_selected_ids(ctx.outlook))
+    _panel_state["text"] = lines + ("\n\nOutlook-Auswahl: %d Mail(s)" % sel if sel else "")
+
+
+def main_panel():
+    """Startup entry: panel + hotkeys + auto-read in one process."""
+    import tkinter as tk
+    ctx = Ctx()
+    ctx.mod = _module()
+    ctx.outlook = _outlook()
+    cfg = ctx.mod._cfg()
+
+    threading.Thread(target=_action_thread_target, daemon=True).start()
+
+    def events():
+        _attach_events(ctx.outlook)
+    _pump_thread(events)
+    global READ_SEEN, READ_EVENT
+    READ_SEEN |= _read_state_load()
+    READ_EVENT = threading.Event()
+    threading.Thread(target=_read_worker, args=(ctx,), daemon=True).start()
+    _trace("auto-journal beim Gelesen aktiv (Events + %ds Sweep, Mailboxen: %s)"
+           % (READ_POLL_SECONDS, ", ".join(_auto_mailboxes(cfg)) or "alle"))
+
+    root = tk.Tk()
+    root.title("SelectLine Kontaktjournal")
+    root.attributes("-topmost", True)
+    root.geometry("+900+120")
+    root.resizable(False, False)
+
+    status = tk.Label(root, text="laeuft (pid %s)" % os.getpid(),
+                      font=("Segoe UI", 9), justify="left", anchor="w")
+    status.pack(fill="x", padx=10, pady=(8, 2))
+
+    def press():
+        ACTION_Q.put(lambda: _panel_manual(ctx))
+
+    tk.Button(root, text="Markierte Mail(s) ablegen", command=press,
+              font=("Segoe UI", 11, "bold"), relief="raised", padx=12, pady=6).pack(
+        fill="x", padx=10, pady=6)
+
+    hotkey_label = tk.Label(root, text="", font=("Segoe UI", 8), fg="#555")
+    hotkey_label.pack(fill="x", padx=10, pady=(0, 6))
+
+    def tick():
+        ACTION_Q.put(lambda: _panel_status(ctx))
+        status.config(text=_panel_state.get("text", ""))
+        root.after(PANEL_REFRESH_MS, tick)
+
+    root.after(1500, tick)
+
+    def label_cb(bound):
+        combo = next((n for i, n in bound if i == HK_JOURNAL), "keinen")
+        root.after(0, lambda: hotkey_label.config(
+            text="Hotkey %s = markierte Mail ablegen (wie der Button)" % combo))
+    _pump_thread(lambda: _hotkey_window(ctx, label_cb))
+
+    _toast("SelectLine Kontaktjournal",
+           "Panel aktiv. Button oder Strg+Alt+J legt die markierte Mail ab "
+           "(jedes Postfach, auch privat). Automatisch bei Gelesen: %s. pid=%s"
+           % (", ".join(_auto_mailboxes(cfg)) or "alle Mailboxen", os.getpid()))
+    root.mainloop()
+
+
+_panel_state = {"text": ""}
 
 
 class Ctx:
@@ -537,5 +739,9 @@ if __name__ == "__main__":
         main_test()
     elif "--run" in sys.argv:
         main_run()
-    else:
+    elif "--panel" in sys.argv:
+        main_panel()
+    elif "--hotkey" in sys.argv:
         main_hotkey()
+    else:
+        main_panel()

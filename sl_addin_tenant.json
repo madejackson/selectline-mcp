@@ -1,14 +1,14 @@
 {
-  "tenants": {
-    "asera.ch": "ASERA",
-    "thermokon.ch": "TK"
-  },
+  "tenants": {"asera.ch": "ASERA", "thermokon.ch": "TK"},
   "default_tenant": "TK",
+  "auto_mailboxes": ["sales@asera.ch", "support@asera.ch", "sales@thermokon.ch", "support@thermokon.ch"],
   "id_status": 2,
   "richtung_in": "E",
   "richtung_out": "A",
   "save_msg": true,
-  "msg_dir": "C:\\Users\\mara\\AppData\\Local\\SelectLineJournal",
+  "msg_dir": "%LOCALAPPDATA%\\SelectLineJournal",
+  "spool_dir": "%LOCALAPPDATA%\\SelectLineJournal",
   "privat_kontakt": 0,
-  "confirm": false
+  "confirm": false,
+  "auto_read": true
 }
