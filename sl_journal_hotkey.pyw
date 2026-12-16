@@ -52,12 +52,17 @@ def _module():
 
 
 def _outlook():
+    """Attach to the RUNNING Outlook. Never launch one.
+
+    Dispatch('Outlook.Application') starts a new Outlook process when nothing is
+    registered. At logon the station autostarts before Outlook, so that used to
+    spawn a windowless Outlook on the startup desktop - Outlook then looked
+    'dead' to the user (their own launch said 'already running'). GetActiveObject
+    only: no Outlook -> caller retries later.
+    """
     import win32com.client as wc
     from win32com.client import gencache
-    try:
-        obj = wc.GetActiveObject("Outlook.Application")
-    except Exception:
-        obj = wc.Dispatch("Outlook.Application")   # not in ROT: start our own
+    obj = wc.GetActiveObject("Outlook.Application")
     try:
         # Early binding: late-bound Explorer/Folder expose no properties.
         return gencache.EnsureDispatch(obj)
@@ -218,11 +223,11 @@ def _trigger_watcher(ctx, stop):
     global OPENED
     # This thread has its own COM apartment: ctx.outlook (created on the main
     # thread) cannot be used here, GetItemFromID would fail across apartments.
+    app = None
     try:
         app = _outlook()
-    except Exception as e:
-        _trace("trigger-watcher outlook: %s" % str(e)[:200])
-        app = None
+    except Exception:
+        _trace("trigger-watcher: Outlook laeuft noch nicht - warte darauf")
     seen_ts = 0
     _trace("trigger-watcher start")
     while not stop.is_set():
@@ -857,16 +862,23 @@ def main_listener():
     READ_EVENT = threading.Event()
     stop = threading.Event()
     threading.Thread(target=_trigger_watcher, args=(ctx, stop), daemon=True).start()
-    try:
-        ctx.outlook = _outlook()
-        if cfg.get("auto_read", True):
-            READ_SEEN |= _read_state_load()
-            READ_EVENT = threading.Event()
-            threading.Thread(target=_read_worker, args=(ctx,), daemon=True).start()
-            _trace("auto-journal beim Gelesen aktiv (Events + %ds Sweep, Mailboxen: %s)"
-                   % (READ_POLL_SECONDS, ", ".join(_auto_mailboxes(cfg)) or "alle"))
-    except Exception as e:
-        _trace("auto-read nicht aktiv: %s" % str(e)[:300])
+    if cfg.get("auto_read", True):
+        READ_SEEN |= _read_state_load()
+        threading.Thread(target=_read_worker, args=(ctx,), daemon=True).start()
+
+        def events():
+            """ItemRead sinks live in their own apartment. Outlook may start
+            AFTER this station (autostart order), so wait for it."""
+            app = None
+            while app is None and not stop.is_set():
+                try:
+                    app = _outlook()
+                except Exception:
+                    time.sleep(10)
+            _trace("Events an %d Inbox(en) angehaengt" % len(_attach_events(app)))
+        _pump_thread(events)
+        _trace("auto-journal beim Gelesen aktiv (Events + %ds Sweep, Mailboxen: %s)"
+               % (READ_POLL_SECONDS, ", ".join(_auto_mailboxes(cfg)) or "alle"))
     _toast("SelectLine Kontaktjournal",
            "Station laeuft (pid %s).\nRibbon-Button 'SL ablegen' in Outlook, "
            "Hotkey %s%s.\nAuto bei Gelesen: %s"
