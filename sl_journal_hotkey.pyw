@@ -534,9 +534,11 @@ ACTION_Q = queue.Queue()
 
 
 def _action_thread_target():
-    """Single STA worker for panel actions (status text, selection, journals)."""
+    """Single STA worker for panel actions (status text, selection, journals).
+    Own Outlook object: the object model is apartment-affine."""
     import pythoncom
     pythoncom.CoInitialize(pythoncom.COINIT_APARTMENTTHREADED)
+    Ctx.outlook = _outlook()
     while True:
         fn = ACTION_Q.get()
         try:
@@ -599,6 +601,7 @@ def _panel_manual(ctx):
     if ctx.outlook is None:
         ctx.outlook = _outlook()
     ids = _selected_ids(ctx.outlook)
+    _trace("panel: manuell ablegen %d Mail(s)" % len(ids))
     if not ids:
         _panel_state["text"] = "Keine Mail in Outlook ausgewaehlt."
         return
@@ -606,13 +609,44 @@ def _panel_manual(ctx):
     _panel_state["text"] = _report(done, skipped)
 
 
+def _local_status(cfg):
+    """Panel status WITHOUT COM: tenant map, auto mailboxes, spool depth.
+
+    `_status_lines` probes live XFakt instances, and a COM activation spawns a
+    SelectLine client process - far too heavy for a 20 s refresh. Use Strg+Alt+K
+    (or the MCP tools) when live client state is wanted.
+    """
+    d = cfg.get("spool_dir") or cfg.get("msg_dir")
+    lines = ["Mandanten: %s" % ", ".join(
+        "%s->%s" % (dom, ten) for dom, ten in sorted(cfg["tenants"].items())),
+        "Auto bei Gelesen: %s" % (", ".join(_auto_mailboxes(cfg)) or "alle Mailboxen")]
+    for tenant in sorted(set(cfg["tenants"].values()) | {cfg["default_tenant"]}):
+        path = os.path.join(d, "journal_spool_%s.jsonl" % tenant)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                n = sum(1 for line in fh if line.strip())
+            lines.append("Spool %s: %d" % (tenant, n))
+        except OSError:
+            lines.append("Spool %s: 0" % tenant)
+    try:
+        with open(os.path.join(d, "journal_ledger.jsonl"), encoding="utf-8") as fh:
+            lines.append("Journalisiert: %d" % sum(1 for line in fh if line.strip()))
+    except OSError:
+        pass
+    return "\n".join(lines)
+
+
 def _panel_status(ctx):
-    """Mandant status + current selection (on the STA action thread)."""
+    """Status + current selection (on the STA action thread, own Outlook object)."""
     if ctx.outlook is None:
-        ctx.outlook = _outlook()
-    lines = ctx.mod._status_lines(ctx.mod._cfg())
-    sel = len(_selected_ids(ctx.outlook))
-    _panel_state["text"] = lines + ("\n\nOutlook-Auswahl: %d Mail(s)" % sel if sel else "")
+        ctx.outlook = _outlook()          # created IN this apartment
+    text = _local_status(ctx.mod._cfg())
+    try:
+        sel = len(_selected_ids(ctx.outlook))
+        text += "\n\nOutlook-Auswahl: %d Mail(s)" % sel if sel else ""
+    except Exception as e:
+        text += "\n(Outlook nicht erreichbar: %s)" % str(e)[:80]
+    _panel_state["text"] = text
 
 
 def main_panel():
@@ -620,14 +654,15 @@ def main_panel():
     import tkinter as tk
     ctx = Ctx()
     ctx.mod = _module()
-    ctx.outlook = _outlook()
     cfg = ctx.mod._cfg()
 
     threading.Thread(target=_action_thread_target, daemon=True).start()
 
     def events():
+        """ItemRead sinks must live in their own apartment: an Outlook object
+        created on the Tk thread cannot be used from this thread."""
         try:
-            _attach_events(ctx.outlook)
+            _attach_events(_outlook())
         except Exception as e:
             _trace("events attach: %s" % str(e)[:300])
     _pump_thread(events)
