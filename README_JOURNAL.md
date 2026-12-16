@@ -97,7 +97,7 @@ Ziel-Mandant starten, Python 3.12 (64-bit) mit pywin32.
 py -3.12 -m pip install pywin32
 
 # 2. Installer holen (SHA pinnt die Dateien - Reproducible)
-$sha = 'b8fc77ca333d1f8c5dbf5c375018a552fb5ae7bf'
+$sha = '8a7b4b17b492ebe326e96ac31b6c4b4339fb50a5'
 Invoke-WebRequest -UseBasicParsing `
   "https://raw.githubusercontent.com/madejackson/selectline-mcp/$sha/install_journal.py" `
   -OutFile "$env:LOCALAPPDATA\install_journal.py"
