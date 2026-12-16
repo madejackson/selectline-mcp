@@ -328,7 +328,7 @@ def _read_worker(ctx):
     happened while this station was down."""
     import pythoncom
     pythoncom.CoInitializeEx(pythoncom.COINIT_APARTMENTTHREADED)
-    global READ_SEEN
+    global READ_SEEN, OPENED
     _trace("read-worker start")
     # The catch-up sweep reads up to 300 items per folder; Outlook's object model
     # is apartment-affine, so that flood delays the ItemRead sinks. Attach first,
