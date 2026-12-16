@@ -1,4 +1,4 @@
-"""Install the Outlook ribbon button for the SelectLine Kontaktjournal.
+r"""Install the Outlook ribbon button for the SelectLine Kontaktjournal.
 
     py -3.12 install_vba.py
 
@@ -29,8 +29,15 @@ def enable_vbe() -> str:
 
 def import_module(bas_path: str) -> str:
     import win32com.client
-    outlook = win32com.client.Dispatch("Outlook.Application")
-    vbe = outlook.VBE
+    # Late binding: the cached gen_py wrapper of Outlook.Application has no VBE
+    # property (it is hidden while AccessVBOM=0), so early binding fails.
+    outlook = win32com.client.dynamic.Dispatch("Outlook.Application")
+    try:
+        vbe = outlook.VBE
+    except Exception as e:
+        raise SystemExit(
+            "VBE nicht erreichbar (%s). AccessVBOM ist gesetzt - Outlook "
+            "beenden und neu starten, dann erneut laufen lassen." % str(e)[:120])
     proj = vbe.ActiveVBProject
     name = "SelectLineJournal"
     for i in range(proj.VBComponents.Count, 0, -1):
