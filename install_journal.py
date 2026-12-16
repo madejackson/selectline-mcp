@@ -17,7 +17,7 @@ import os
 import sys
 import urllib.request
 
-SHA_ONE = "f3147f94ce66d54ffde52c1eff5557ca3f036e56"
+SHA_ONE = "7a3bafd125fd3470ddad031853f81e92997fb7de"
 REPO = "madejackson/selectline-mcp"
 FILES = [
     "sl_journal_hotkey.pyw",
