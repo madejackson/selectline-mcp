@@ -54,7 +54,10 @@ def _module():
 def _outlook():
     import win32com.client as wc
     from win32com.client import gencache
-    obj = wc.GetActiveObject("Outlook.Application")
+    try:
+        obj = wc.GetActiveObject("Outlook.Application")
+    except Exception:
+        obj = wc.Dispatch("Outlook.Application")   # not in ROT: start our own
     try:
         # Early binding: late-bound Explorer/Folder expose no properties.
         return gencache.EnsureDispatch(obj)
@@ -734,6 +737,17 @@ def main_hotkey():
     win32gui.PumpMessages()
 
 
+def _crash_log(exc):
+    """pythonw has no console: a startup exception must reach hotkey.log."""
+    import traceback
+    try:
+        with open(os.path.join(_log_dir(), "hotkey.log"), "a", encoding="utf-8") as f:
+            f.write("CRASH pid=%s\n%s\n" % (os.getpid(),
+                    traceback.format_exc()[:2000]))
+    except OSError:
+        pass
+
+
 if __name__ == "__main__":
     if "--test" in sys.argv:
         main_test()
@@ -744,4 +758,10 @@ if __name__ == "__main__":
     elif "--hotkey" in sys.argv:
         main_hotkey()
     else:
-        main_panel()
+        try:
+            main_panel()
+        except SystemExit:
+            raise
+        except Exception as e:
+            _crash_log(e)
+            raise
