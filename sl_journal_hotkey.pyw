@@ -242,6 +242,9 @@ def _store_is_auto(root_name: str, auto: list) -> bool:
     return low in auto
 
 
+ATTACHED_EVENTS = []      # WithEvents sinks are dropped by GC if unreferenced
+
+
 def _attach_events(outlook):
     """Subscribe to read events on the configured inboxes. No polling for the trigger."""
     import win32com.client
@@ -260,11 +263,17 @@ def _attach_events(outlook):
                 _trace("ItemRead: %s" % str(e)[:160])
 
     attached = []
-    for store in outlook.Session.Stores:
+    try:
+        stores = list(outlook.Session.Stores)
+    except Exception as e:
+        _trace("Stores: %s" % str(e)[:160])
+        return []
+    for store in stores:
         try:
             root = store.GetRootFolder()
             store_name = str(root.Name)
-        except Exception:
+        except Exception as e:
+            _trace("store root: %s" % str(e)[:120])
             continue
         if not _store_is_auto(store_name, auto):
             _trace("events uebersprungen: %s (nicht in auto_mailboxes)" % store_name[:40])
@@ -278,7 +287,8 @@ def _attach_events(outlook):
                 continue
             if name.lower() in ("posteingang", "inbox"):
                 try:
-                    win32com.client.WithEvents(fld.Items, MailEvents)
+                    ev = win32com.client.WithEvents(fld.Items, MailEvents)
+                    ATTACHED_EVENTS.append(ev)   # keep alive: GC drops the sink
                     attached.append(str(fld.FolderPath))
                 except Exception as e:
                     _trace("WithEvents %s: %s" % (name, str(e)[:120]))
@@ -612,7 +622,10 @@ def main_panel():
     threading.Thread(target=_action_thread_target, daemon=True).start()
 
     def events():
-        _attach_events(ctx.outlook)
+        try:
+            _attach_events(ctx.outlook)
+        except Exception as e:
+            _trace("events attach: %s" % str(e)[:300])
     _pump_thread(events)
     global READ_SEEN, READ_EVENT
     READ_SEEN |= _read_state_load()
