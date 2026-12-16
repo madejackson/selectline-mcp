@@ -374,6 +374,7 @@ def _sweep_unread(ctx, seed=False):
     seed=True marks them as known without journaling - the first run must not
     push the whole mailbox into SelectLine. Unread mail is never touched.
     """
+    global READ_SEEN
     cfg = ctx.mod._cfg()
     auto = _auto_mailboxes(cfg)
     ids = set()
