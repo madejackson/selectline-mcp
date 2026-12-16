@@ -103,5 +103,32 @@ Set-ItemProperty -Path $addinKey -Name 'Description' -Value 'SelectLine Kontaktj
 Set-ItemProperty -Path $addinKey -Name 'FriendlyName' -Value 'SelectLine Kontaktjournal'
 Set-ItemProperty -Path $addinKey -Name 'LoadBehavior' -Value 3 -Type DWord
 
+# Outlook setzt LoadBehavior auf 2 (deaktiviert), wenn es ein Add-In als langsam
+# einstuft oder eine Add-In-Richtlinie greift (hier: adminsecuritymode=3).
+# Beide Hueren offen halten: DoNotDisableAddinList und die Vertrauensliste.
+$dis = 'HKCU:\Software\Microsoft\Office\16.0\Outlook\Security\Add-in Disabling'
+New-Item -Path $dis -Force | Out-Null
+Set-ItemProperty -Path $dis -Name 'DoNotDisableAddinList' -Value 1 -Type DWord
+$dn = "$dis\DoNotDisableAddinList"
+New-Item -Path $dn -Force | Out-Null
+Set-ItemProperty -Path $dn -Name $Guid -Value 1 -Type DWord
+Set-ItemProperty -Path $dn -Name $ProgId -Value 1 -Type DWord
+
+$polSec = 'HKCU:\Software\Policies\Microsoft\Office\16.0\outlook\security'
+New-Item -Path $polSec -Force | Out-Null
+if (-not (Get-ItemProperty $polSec -EA SilentlyContinue).'adminsecuritymode') {
+    Set-ItemProperty -Path $polSec -Name 'adminsecuritymode' -Value 0 -Type DWord
+}
+$trust = "$polSec\trusted add-in list"
+New-Item -Path $trust -Force | Out-Null
+$existing = (Get-ItemProperty $trust -EA SilentlyContinue).PSObject.Properties |
+    Where-Object { $_.Name -match '^\d+$' } | ForEach-Object { $_.Value }
+$free = 1
+while ($existing -contains $ProgId) { $free = $existing.Count + 1 }
+if ($existing -notcontains $ProgId) {
+    Set-ItemProperty -Path $trust -Name "$free" -Value $ProgId
+}
+Write-Host "Add-In-Deaktivierung ausgenommen + Vertrauensliste: $ProgId"
+
 Write-Host "registriert: $ProgId ($Guid) LoadBehavior=3"
 Write-Host 'Outlook beenden und neu starten, dann Band-Tab "SelectLine". Fuer die Schnellzugriffleiste: Rechtsklick auf den Button -> Ganz oben hinzufuegen.'
