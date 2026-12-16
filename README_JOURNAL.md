@@ -14,31 +14,22 @@ Geschrieben wird **nur über den COM-Connector** `XFakt.App`. SQL ist SELECT-onl
 | Ribbon-Button **SL ablegen** in Outlook | **jedes** Postfach, auch privat | nach Mailbox-Domain |
 | Strg+Alt+J (global) | **jedes** Postfach, auch privat | nach Mailbox-Domain |
 
-Der Button ist ein **COM-Add-In** (`SelectLineJournalAddin.cs`, kompiliert zur DLL): es
-schreibt die EntryIDs der Auswahl nach
-`%LOCALAPPDATA%\SelectLineJournal\journal_trigger.json`. Die Station
-(`sl_journal_hotkey.pyw`, ohne Fenster) liest die Datei und legt ab. Ein eigenes
-Panel-Fenster gibt es nicht mehr; `--panel` startet es bei Bedarf zusätzlich.
+Der Button existiert auf Firmendrehern wie nb03 **nicht**: eigene COM-Add-Ins
+sind dort nicht zugaessig. Gruende, alle nachgewiesen:
 
-Add-In registrieren (pro Client, ohne Administrator, ohne Office-Änderung):
+* Endpoint-Security (Cynet) blockiert die Muster, die ein selbst registriertes
+  Add-In braucht: HKCU\Software\Classes\CLSID\{...}\InprocServer32 =
+  mscoree.dll mit Codebase auf eine unsignierte DLL in %LOCALAPPDATA%.
+* GPO `adminsecuritymode=3` (corp.asera.ch) = alle Add-Ins deaktiviert;
+  `trusted add-in list` und DoNotDisableAddinList greifen bei Mode 3 nicht.
+* Die VBA-Engine fehlt: Vbe7.dll/Vba7.dll nicht vorhanden, `Outlook.Application.VBE`
+  ist nicht erreichbar (der gelistete "Microsoft VBA for Outlook Addin" ist nur
+  der Host OUTLVBA.DLL). VBA-Makros sind auf diesem Client nicht ausfuehrbar.
 
-```powershell
-cd "$env:LOCALAPPDATA\SelectLineJournal\bin"
-powershell -NoProfile -ExecutionPolicy Bypass -File .\register_addin.ps1
-```
-
-Das kompiliert mit `csc.exe` (.NET Framework 4, Windows-Bordmittel), registriert
-die DLL in `HKCU\Software\Classes` und setzt
-`HKCU\Software\Microsoft\Office\Outlook\AddIns\SelectLineJournal.Addin`
-`LoadBehavior=3`. **Outlook beenden und neu starten.** Der Button erscheint als
-Band-Tab **SelectLine** → Gruppe **Kontaktjournal** → **SL ablegen**; für die
-Schnellzugriffleiste: Rechtsklick auf den Button → **Ganz oben hinzufügen**.
-Kontrolle: `register_addin.ps1 -Verify`, Rücknahme: `-Uninstall`.
-
-Warum kein VBA-Makro: auf diesem Client fehlt die VBA-Laufzeit (C2R
-`HomeBusiness2024Retail` ohne `Vbe7.dll`), `Outlook.Application.VBE` ist nicht
-erreichbar, auch mit `AccessVBOM=1`. `SelectLineJournal.bas` + `install_vba.py`
-bleiben als Notlösung für Clients **mit** VBA.
+Ablage funktioniert ohne Outlook-Eingriff: Mail als gelesen markieren
+(Auto-Journal) oder manuell ueber das offizielle SelectLine-Add-In
+(`C:\Program Files (x86)\SelectLine\OutlookAddInAuftragCRM`, VSTO, signiert).
+Fuer einen echten Button: IT-Ticket, freigegebenes signiertes Add-In.
 
 `sl_addin_tenant.json` steuert beides:
 
@@ -81,9 +72,6 @@ bleiben als Notlösung für Clients **mit** VBA.
 | `sl_addin_tenant.json` | Routing/Auto-Konfiguration |
 | `tenants.json` | Mandant ↔ DB ↔ Mailbox, Launch-Args |
 | `install_journal.py` | Installer für andere Clients |
-| `SelectLineJournalAddin.cs` | Outlook-COM-Add-In: Ribbon-Button **SL ablegen** schreibt die Auswahl-EntryIDs in `journal_trigger.json` |
-| `register_addin.ps1` | kompiliert (csc.exe) + registriert das Add-In pro Benutzer; `-Verify`, `-Uninstall` |
-| `SelectLineJournal.bas` | VBA-Makro (Notlösung, nur Clients mit VBA-Laufzeit) |
 | `install_vba.py` | Makro in Outlook importieren + AccessVBOM setzen |
 | `secrets.env` | SelectLine-Benutzer/Passwort (nicht im Repo) |
 
@@ -97,7 +85,7 @@ Ziel-Mandant starten, Python 3.12 (64-bit) mit pywin32.
 py -3.12 -m pip install pywin32
 
 # 2. Installer holen (SHA pinnt die Dateien - Reproducible)
-$sha = '7a3bafd125fd3470ddad031853f81e92997fb7de'
+$sha = 'f6baa86400dd08cdac845ae00e8fd86b0f6d6f6b'
 Invoke-WebRequest -UseBasicParsing `
   "https://raw.githubusercontent.com/madejackson/selectline-mcp/$sha/install_journal.py" `
   -OutFile "$env:LOCALAPPDATA\install_journal.py"
