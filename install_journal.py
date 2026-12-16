@@ -17,7 +17,7 @@ import os
 import sys
 import urllib.request
 
-SHA_ONE = "7a3bafd125fd3470ddad031853f81e92997fb7de"
+SHA_ONE = "0bc6a5aa60dc0572cc209207cddd900dc746d641"
 REPO = "madejackson/selectline-mcp"
 FILES = [
     "sl_journal_hotkey.pyw",
@@ -25,10 +25,6 @@ FILES = [
     "sl_journal_dedup.py",
     "sl_addin_tenant.json",
     "tenants.json",
-    "SelectLineJournalAddin.cs",
-    "register_addin.ps1",
-    "SelectLineJournal.bas",
-    "install_vba.py",
 ]
 BASE = os.path.join(os.environ.get("LOCALAPPDATA", os.getcwd()), "SelectLineJournal")
 DEST = os.path.join(BASE, "bin")
@@ -87,9 +83,9 @@ def main() -> int:
 
     print("\nnext steps")
     print("  1. put the SelectLine user/password into %s" % SECRETS)
-    print('  2. Outlook-Add-In registrieren (Ribbon-Button "SL ablegen"):')
-    print('     powershell -NoProfile -ExecutionPolicy Bypass -File "%s\register_addin.ps1"' % DEST)
-    print('     danach Outlook neu starten. VBA-Notloesung: py -3.12 -X utf8 "%s\install_vba.py"' % DEST)
+    print('  2. Ribbon-Button: nicht installiert. Auf diesem Firmendrechner sind')
+    print('     eigene COM-Add-Ins nicht zugaessig (Cynet-EDR, GPO adminsecuritymode,')
+    print('     VBA-Engine fehlt). Button = offizielle SelectLine-Route, siehe README.')
     print("     (sets AccessVBOM; restart Outlook, run it again, then add the")
     print("      macro SelectLineJournal.SelectLineAblegen to the ribbon)")
     print("  3. check sl_addin_tenant.json (auto_mailboxes, tenants)")
