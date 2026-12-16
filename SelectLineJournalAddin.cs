@@ -20,6 +20,7 @@ using System;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Reflection;
 
 [assembly: AssemblyVersion("1.0.0.0")]
 
@@ -187,15 +188,12 @@ namespace SelectLineJournal
     public interface IRibbonControl
     {
         [DispId(1)]
-        [return: MarshalAs(UnmanagedType.BStr)]
         string Id { get; }
 
         [DispId(2)]
-        [return: MarshalAs(UnmanagedType.BStr)]
         string Context { get; }
 
         [DispId(3)]
-        [return: MarshalAs(UnmanagedType.BStr)]
         string ContextID { get; }
     }
 }
