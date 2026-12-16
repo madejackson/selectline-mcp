@@ -58,7 +58,7 @@ if (-not (Test-Path $Bin)) { New-Item -ItemType Directory -Path $Bin -Force | Ou
 
 # Quellen liegen im Arbeitsverzeichnis (Download) oder schon in bin.
 $here = Join-Path (Get-Location).Path 'SelectLineJournalAddin.cs'
-if (Test-Path $here) { Copy-Item $here $Src -Force }
+if ((Test-Path $here) -and ($here -ne $Src)) { Copy-Item $here $Src -Force }
 if (-not (Test-Path $Src)) {
     throw 'SelectLineJournalAddin.cs nicht gefunden - zuerst aus dem Repo laden (siehe README_JOURNAL.md)'
 }
