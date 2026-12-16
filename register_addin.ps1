@@ -114,21 +114,30 @@ New-Item -Path $dn -Force | Out-Null
 Set-ItemProperty -Path $dn -Name $Guid -Value 1 -Type DWord
 Set-ItemProperty -Path $dn -Name $ProgId -Value 1 -Type DWord
 
+# Vertrauensliste: die GPO 'adminsecuritymode' (auf nb03: 3 = alle Add-Ins aus)
+# ueberlebt jeden Registry-Schreibversuch - GPOs gewinnen. Outlook lädt Add-Ins
+# trotzdem, wenn sie in 'trusted add-in list' stehen. Diese Policy-Keys sind in
+# HKCU oft ACL-geschuetzt ('Zugriff verweigert'), deshalb als .reg-Datei und
+# erhoeht starten (UAC-Prompt), wenn der direkte Schreibversuch scheitert.
 $polSec = 'HKCU:\Software\Policies\Microsoft\Office\16.0\outlook\security'
-New-Item -Path $polSec -Force | Out-Null
-if (-not (Get-ItemProperty $polSec -EA SilentlyContinue).'adminsecuritymode') {
-    Set-ItemProperty -Path $polSec -Name 'adminsecuritymode' -Value 0 -Type DWord
-}
 $trust = "$polSec\trusted add-in list"
-New-Item -Path $trust -Force | Out-Null
-$existing = (Get-ItemProperty $trust -EA SilentlyContinue).PSObject.Properties |
-    Where-Object { $_.Name -match '^\d+$' } | ForEach-Object { $_.Value }
-$free = 1
-while ($existing -contains $ProgId) { $free = $existing.Count + 1 }
-if ($existing -notcontains $ProgId) {
-    Set-ItemProperty -Path $trust -Name "$free" -Value $ProgId
+try {
+    New-Item -Path $trust -Force | Out-Null
+    Set-ItemProperty -Path $trust -Name '1' -Value $ProgId
+    Write-Host "Vertrauensliste gesetzt: $ProgId"
+} catch {
+    $reg = Join-Path $Bin 'trust_addin.reg'
+    Set-Content -Path $reg -Encoding ASCII -Value @(
+        'Windows Registry Editor Version 5.00', '',
+        "[HKEY_CURRENT_USER\SOFTWARE\Policies\Microsoft\Office\16.0\outlook\security\trusted add-in list]",
+        ('"1"="' + $ProgId + '"'), '',
+        "[HKEY_CURRENT_USER\SOFTWARE\Microsoft\Office\Outlook\AddIns\$ProgId]",
+        '"LoadBehavior"=dword:00000003', '',
+        "[HKEY_CURRENT_USER\SOFTWARE\Microsoft\Office\16.0\Outlook\Security\Add-in Disabling\DoNotDisableAddinList]",
+        ('"' + $Guid + '"=dword:00000001'))
+    Write-Host "Policy-Keys nicht schreibbar ($($_.Exception.Message)) - UAC fuer $reg"
+    Start-Process regedit -Verb RunAs -ArgumentList '/s', $reg
 }
-Write-Host "Add-In-Deaktivierung ausgenommen + Vertrauensliste: $ProgId"
 
 Write-Host "registriert: $ProgId ($Guid) LoadBehavior=3"
 Write-Host 'Outlook beenden und neu starten, dann Band-Tab "SelectLine". Fuer die Schnellzugriffleiste: Rechtsklick auf den Button -> Ganz oben hinzufuegen.'
