@@ -848,7 +848,7 @@ def _load_tray_icon(kind: str):
     path = _tray_icon_path(kind)
     if not os.path.exists(path):
         _draw_tray_icons()
-    return win32gui.LoadImage(path, win32con.IMAGE_ICON,
+    return win32gui.LoadImage(0, path, win32con.IMAGE_ICON, 0, 0,
                               win32con.LR_LOADFROMFILE | win32con.LR_DEFAULTSIZE)
 
 
