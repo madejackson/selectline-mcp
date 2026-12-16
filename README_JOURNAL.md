@@ -35,6 +35,11 @@ Geschrieben wird **nur über den COM-Connector** `XFakt.App`. SQL ist SELECT-onl
 * Ist der Ziel-Mandant nicht aktiv, wird die Mail nach
   `%LOCALAPPDATA%\SelectLineJournal\journal_spool_<TENANT>.jsonl` vorgemerkt und
   abgelegt, sobald der Client dieses Mandanten läuft.
+  **Wichtig:** COM-Activierung bindet genau *eine* Client-Instanz. Sind beide
+  Mandanten gleichzeitig gestartet, kann der zweite Mandant (typisch ASERA)
+  nicht erreicht werden → Mails bleiben im Spool. Abhilfe: nur den Ziel-Mandanten
+  laufen lassen, oder die Warteschlange über den MCP-Server abarbeiten
+  (`sl_flush_spool`, Mandant = ASERA). Der Panel zeigt die Spool-Tiefe.
 * Dedup: Ledger `journal_ledger.jsonl` + SELECT-Probe gegen `JOURNAL/JOURNALLINK`.
   Dieselbe Mail → "bereits abgelegt (GUID)", keine zweite Zeile.
 * kein Dialog (`confirm=false`), nur Toast; Toasts sind Topmost und self-destruct.
@@ -111,6 +116,6 @@ dort nutzt der Client zusätzlich `sl_com_mcp.py` (MCP-Server) und
 | Panel/Toast unsichtbar | vom Dienst aus gestartet → über Startmenü-Verknüpfung starten |
 | "0 Inboxen" / `AttributeError` auf Outlook-Objekten | korrupter pywintypes-Cache: `%LOCALAPPDATA%\Temp\gen_py` löschen, Station neu starten |
 | Hotkey tot | Combo belegt → Fallback Strg+Alt+F9/F11; `hotkey.log` nennt den aktiven Combo |
-| Mail geht in den Spool | Ziel-Mandant nicht aktiv → SelectLine-Client mit `M:<MANDANT>` starten, dann flushen (`sl_flush_spool`) |
+| Mail geht in den Spool | Ziel-Mandant nicht aktiv → SelectLine-Client mit `M:<MANDANT>` starten, dann flushen (`sl_flush_spool`). laufen **beide** Mandanten gleichzeitig, ist der zweite über COM nicht erreichbar |
 | keine CRM-Adresse | Absender steht nicht in `CRM_ADRESSEN` (E-Mail/EMail2/Homepage/Zusatz) — im CRM anlegen |
 | Konfig ignoriert | Datei darf **keinen BOM** haben; `Set-Content -Encoding utf8` schreibt BOM in PowerShell 5.1 → `[IO.File]::WriteAllText(..., UTF8Encoding($false))` |
