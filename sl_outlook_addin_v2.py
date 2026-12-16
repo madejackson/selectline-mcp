@@ -109,6 +109,11 @@ def _cfg() -> dict:
             cfg.update(json.load(fh))
     except Exception:
         pass
+    # Portable paths: config may use %LOCALAPPDATA% so one file works on any
+    # client. Expandvars leaves concrete paths (nb03) untouched.
+    for k, v in cfg.items():
+        if isinstance(v, str):
+            cfg[k] = os.path.expandvars(v)
     return cfg
 
 
