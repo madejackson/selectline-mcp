@@ -344,13 +344,19 @@ def _read_worker(ctx):
     except Exception as e:
         _trace("catchup: %s" % str(e)[:200])
     while True:
-        READ_EVENT.wait()
+        # Timeout = periodic sweep: ItemRead only fires when Outlook opens an
+        # item, so reads done by rules/markers (or by code) need the sweep.
+        fired = READ_EVENT.wait(READ_POLL_SECONDS)
         READ_EVENT.clear()
-        if not OPENED:
-            continue
         try:
             if ctx.outlook is None:
                 ctx.outlook = _outlook()
+            if not fired:
+                fresh = _sweep_unread(ctx)
+                if fresh:
+                    OPENED |= fresh
+            if not OPENED:
+                continue
             done, skipped = _journal_ids(ctx.mod, ctx.outlook, OPENED)
             if done:
                 _toast("SelectLine Kontaktjournal",
