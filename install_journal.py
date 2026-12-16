@@ -17,7 +17,7 @@ import os
 import sys
 import urllib.request
 
-SHA_ONE = "c9fc0064b1169e6596da93ba16c4fa388fa177f6"
+SHA_ONE = "b8fc77ca333d1f8c5dbf5c375018a552fb5ae7bf"
 REPO = "madejackson/selectline-mcp"
 FILES = [
     "sl_journal_hotkey.pyw",
@@ -25,6 +25,8 @@ FILES = [
     "sl_journal_dedup.py",
     "sl_addin_tenant.json",
     "tenants.json",
+    "SelectLineJournalAddin.cs",
+    "register_addin.ps1",
     "SelectLineJournal.bas",
     "install_vba.py",
 ]
@@ -85,7 +87,9 @@ def main() -> int:
 
     print("\nnext steps")
     print("  1. put the SelectLine user/password into %s" % SECRETS)
-    print('  2. ribbon button: py -3.12 -X utf8 "%s\install_vba.py"' % DEST)
+    print('  2. Outlook-Add-In registrieren (Ribbon-Button "SL ablegen"):')
+    print('     powershell -NoProfile -ExecutionPolicy Bypass -File "%s\register_addin.ps1"' % DEST)
+    print('     danach Outlook neu starten. VBA-Notloesung: py -3.12 -X utf8 "%s\install_vba.py"' % DEST)
     print("     (sets AccessVBOM; restart Outlook, run it again, then add the")
     print("      macro SelectLineJournal.SelectLineAblegen to the ribbon)")
     print("  3. check sl_addin_tenant.json (auto_mailboxes, tenants)")
