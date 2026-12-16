@@ -212,6 +212,7 @@ def _trigger_path(cfg):
 
 def _trigger_watcher(ctx, stop):
     """Poll the trigger file; journal whatever the macro listed."""
+    import json
     import pythoncom
     pythoncom.CoInitializeEx(pythoncom.COINIT_APARTMENTTHREADED)
     global OPENED
@@ -222,7 +223,8 @@ def _trigger_watcher(ctx, stop):
         try:
             with open(path, encoding="utf-8") as fh:
                 row = json.load(fh)
-        except Exception:
+        except Exception as e:
+            _trace("trigger lesen: %s" % str(e)[:160])
             time.sleep(TRIGGER_POLL_SECONDS)
             continue
         ts = float(row.get("ts") or 0)
