@@ -328,6 +328,7 @@ def _read_worker(ctx):
     happened while this station was down."""
     import pythoncom
     pythoncom.CoInitialize(pythoncom.COINIT_APARTMENTTHREADED)
+    _trace("read-worker start")
     # The catch-up sweep reads up to 300 items per folder; Outlook's object model
     # is apartment-affine, so that flood delays the ItemRead sinks. Attach first,
     # sweep later.
@@ -538,7 +539,11 @@ def _action_thread_target():
     Own Outlook object: the object model is apartment-affine."""
     import pythoncom
     pythoncom.CoInitialize(pythoncom.COINIT_APARTMENTTHREADED)
-    Ctx.outlook = _outlook()
+    _trace("action-thread start")
+    try:
+        Ctx.outlook = _outlook()
+    except Exception as e:
+        _trace("action-thread outlook: %s" % str(e)[:200])
     while True:
         fn = ACTION_Q.get()
         try:
@@ -550,11 +555,18 @@ def _action_thread_target():
 
 def _pump_thread(fn):
     """Thread with its own Win32 message pump (RegisterHotKey / WithEvents are
-    per-thread and need dispatching)."""
+    per-thread and need dispatching). Every step is traced: pythonw has no
+    console, and a thread that dies silently is invisible."""
     def run():
-        import pythoncom
-        pythoncom.CoInitialize(pythoncom.COINIT_APARTMENTTHREADED)
-        fn()
+        try:
+            import pythoncom
+            pythoncom.CoInitialize(pythoncom.COINIT_APARTMENTTHREADED)
+            _trace("pump-thread %s start" % getattr(fn, "__name__", "?"))
+            fn()
+            _trace("pump-thread %s bereit" % getattr(fn, "__name__", "?"))
+        except Exception as e:
+            _trace("pump-thread %s: %s" % (getattr(fn, "__name__", "?"), str(e)[:300]))
+            return
         msg = ctypes.wintypes.MSG()
         u = ctypes.windll.user32
         while u.GetMessageW(ctypes.byref(msg), 0, 0, 0) > 0:
