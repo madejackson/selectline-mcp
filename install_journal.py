@@ -7,7 +7,7 @@ Run on any Windows client that has Outlook, the SelectLine client and Python
 
 It downloads the station files into %LOCALAPPDATA%\\SelectLineJournal\\bin,
 creates the autostart shortcut (Start Menu folder = interactive desktop, so
-the panel window is visible after login) and writes a secrets.env template.
+the station runs after login) and writes a secrets.env template.
 
 Files come from github.com/madejackson/selectline-mcp pinned to SHA_ONE, so a
 re-run never silently changes behaviour.
@@ -25,6 +25,8 @@ FILES = [
     "sl_journal_dedup.py",
     "sl_addin_tenant.json",
     "tenants.json",
+    "SelectLineJournal.bas",
+    "install_vba.py",
 ]
 BASE = os.path.join(os.environ.get("LOCALAPPDATA", os.getcwd()), "SelectLineJournal")
 DEST = os.path.join(BASE, "bin")
@@ -83,11 +85,14 @@ def main() -> int:
 
     print("\nnext steps")
     print("  1. put the SelectLine user/password into %s" % SECRETS)
-    print("  2. check sl_addin_tenant.json (auto_mailboxes, tenants)")
-    print("  3. sign out/in, or start it now:")
+    print('  2. ribbon button: py -3.12 -X utf8 "%s\install_vba.py"' % DEST)
+    print("     (sets AccessVBOM; restart Outlook, run it again, then add the")
+    print("      macro SelectLineJournal.SelectLineAblegen to the ribbon)")
+    print("  3. check sl_addin_tenant.json (auto_mailboxes, tenants)")
+    print("  4. sign out/in, or start it now:")
     print("     start \"\"%s\" \"%s\\sl_journal_hotkey.pyw\"" % (
         sys.executable.replace("python.exe", "pythonw.exe"), DEST))
-    print("  4. probe: py -3.12 \"%s\\sl_journal_hotkey.pyw\" --test" % DEST)
+    print('  5. probe: py -3.12 "%s\\sl_journal_hotkey.pyw" --test' % DEST)
     return 0
 
 
