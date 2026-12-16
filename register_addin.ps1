@@ -51,6 +51,8 @@ if ($Verify) {
     "progid   : $(Test-Path $progKey)"
     "addins   : $(Test-Path $addinKey) LoadBehavior=$(if (Test-Path $addinKey) { (Get-ItemProperty $addinKey).LoadBehavior } else { '-' })"
     "outlook   : $((Get-Process outlook -EA SilentlyContinue | Measure-Object).Count) Prozess(e)"
+    $log = Join-Path $env:LOCALAPPDATA 'SelectLineJournal\addin_net.log'
+    if (Test-Path $log) { 'addin_net.log (letzte 5):'; Get-Content $log -Encoding UTF8 | Select-Object -Last 5 }
     exit 0
 }
 
@@ -70,9 +72,10 @@ if (-not (Test-Path $csc)) {
 if (-not (Test-Path $csc)) { throw 'csc.exe (.NET Framework 4 C#-Compiler) nicht gefunden' }
 
 Write-Host "kompiliere $Src"
-& $csc /nologo /target:library /optimize+ /out:"$Dll" "$Src"
+$Tlb = [IO.Path]::ChangeExtension($Dll, '.tlb')
+& $csc /nologo /target:library /optimize+ /tlb:"$Tlb" /out:"$Dll" "$Src"
 if ($LASTEXITCODE -ne 0) { throw "csc fehlgeschlagen ($LASTEXITCODE)" }
-Write-Host "DLL: $Dll $((Get-Item $Dll).Length) bytes"
+Write-Host "DLL: $Dll $((Get-Item $Dll).Length) bytes, TLB: $Tlb $((Get-Item $Tlb).Length) bytes"
 
 # Managed-COM-Registrierung, pro Benutzer. Die Aktivierungswerte (Class,
 # Assembly, RuntimeVersion, Codebase) gehoeren in InprocServer32 - so wie regasm
@@ -88,6 +91,7 @@ Set-ItemProperty -Path $inprocKey -Name 'Class' -Value $Class
 Set-ItemProperty -Path $inprocKey -Name 'Assembly' -Value $Assembly
 Set-ItemProperty -Path $inprocKey -Name 'RuntimeVersion' -Value 'v4.0.30319'
 Set-ItemProperty -Path $inprocKey -Name 'Codebase' -Value "file://$Dll"
+if (Test-Path $Tlb) { Set-ItemProperty -Path $clsidKey -Name 'TypeLib' -Value $Guid }
 
 New-Item -Path $progKey -Force | Out-Null
 New-Item -Path "$progKey\CLSID" -Force | Out-Null

@@ -40,6 +40,8 @@ namespace SelectLineJournal
             [MarshalAs(UnmanagedType.IDispatch)] object addInInst,
             ref Array custom)
         {
+            Log("OnConnection mode=" + connectMode +
+                " app=" + (application == null ? "null" : application.GetType().Name));
             _app = application;
         }
 
@@ -55,6 +57,7 @@ namespace SelectLineJournal
         // ---- IRibbonExtensibility ------------------------------------------
         public string GetCustomUI(string ribbonID)
         {
+            Log("GetCustomUI ribbonID=" + ribbonID);
             return @"<?xml version=""1.0"" encoding=""UTF-8""?>
 <ribbon xmlns=""http://schemas.microsoft.com/office/2006/01/25/ribbon"">
   <tab id=""slTab"" label=""SelectLine"">
@@ -67,6 +70,20 @@ namespace SelectLineJournal
 </ribbon>";
         }
 
+        private static void Log(string msg)
+        {
+            try
+            {
+                string dir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "SelectLineJournal");
+                Directory.CreateDirectory(dir);
+                File.AppendAllText(Path.Combine(dir, "addin_net.log"),
+                    DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " " + msg + Environment.NewLine);
+            }
+            catch { }
+        }
+
         public void OnAction(IRibbonControl control)
         {
             try
@@ -76,6 +93,7 @@ namespace SelectLineJournal
             }
             catch (Exception ex)
             {
+                Log("OnAction FEHLER: " + ex);
                 TryStatusBar("SelectLine: " + ex.Message);
             }
         }
@@ -121,6 +139,7 @@ namespace SelectLineJournal
                           ", \"ids\": [" + ids + "]}";
             File.WriteAllText(Path.Combine(dir, "journal_trigger.json"), json,
                               new UTF8Encoding(false));
+            Log("OnAction: " + mails + " Mail(s) uebergeben");
             return mails;
         }
 
