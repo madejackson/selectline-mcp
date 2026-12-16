@@ -229,6 +229,13 @@ def _trigger_watcher(ctx, stop):
     except Exception:
         _trace("trigger-watcher: Outlook laeuft noch nicht - warte darauf")
     seen_ts = 0
+    # A trigger file from a previous run must not be replayed on restart.
+    try:
+        with open(_trigger_path(ctx.mod._cfg()), encoding="utf-8") as fh:
+            seen_ts = float(json.load(fh).get("ts") or 0)
+        _trace("trigger seed: ts %s als bekannt markiert" % seen_ts)
+    except Exception:
+        pass
     _trace("trigger-watcher start")
     while not stop.is_set():
         path = _trigger_path(ctx.mod._cfg())
