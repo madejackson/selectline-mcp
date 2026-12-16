@@ -72,10 +72,12 @@ if (-not (Test-Path $csc)) {
 if (-not (Test-Path $csc)) { throw 'csc.exe (.NET Framework 4 C#-Compiler) nicht gefunden' }
 
 Write-Host "kompiliere $Src"
-$Tlb = [IO.Path]::ChangeExtension($Dll, '.tlb')
-& $csc /nologo /target:library /optimize+ /tlb:"$Tlb" /out:"$Dll" "$Src"
+# /tlb gibt es nur im Roslyn-csc; der mitgelieferte .NET-Framework-csc kennt es
+# nicht. Outlook erkennt IRibbonExtensibility auch ohne Typbibliothek (QueryInterface
+# nach der Interface-IID), deshalb ohne /tlb kompilieren.
+& $csc /nologo /target:library /optimize+ /out:"$Dll" "$Src"
 if ($LASTEXITCODE -ne 0) { throw "csc fehlgeschlagen ($LASTEXITCODE)" }
-Write-Host "DLL: $Dll $((Get-Item $Dll).Length) bytes, TLB: $Tlb $((Get-Item $Tlb).Length) bytes"
+Write-Host "DLL: $Dll $((Get-Item $Dll).Length) bytes"
 
 # Managed-COM-Registrierung, pro Benutzer. Die Aktivierungswerte (Class,
 # Assembly, RuntimeVersion, Codebase) gehoeren in InprocServer32 - so wie regasm
@@ -91,7 +93,6 @@ Set-ItemProperty -Path $inprocKey -Name 'Class' -Value $Class
 Set-ItemProperty -Path $inprocKey -Name 'Assembly' -Value $Assembly
 Set-ItemProperty -Path $inprocKey -Name 'RuntimeVersion' -Value 'v4.0.30319'
 Set-ItemProperty -Path $inprocKey -Name 'Codebase' -Value "file://$Dll"
-if (Test-Path $Tlb) { Set-ItemProperty -Path $clsidKey -Name 'TypeLib' -Value $Guid }
 
 New-Item -Path $progKey -Force | Out-Null
 New-Item -Path "$progKey\CLSID" -Force | Out-Null
