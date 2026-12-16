@@ -216,6 +216,13 @@ def _trigger_watcher(ctx, stop):
     import pythoncom
     pythoncom.CoInitializeEx(pythoncom.COINIT_APARTMENTTHREADED)
     global OPENED
+    # This thread has its own COM apartment: ctx.outlook (created on the main
+    # thread) cannot be used here, GetItemFromID would fail across apartments.
+    try:
+        app = _outlook()
+    except Exception as e:
+        _trace("trigger-watcher outlook: %s" % str(e)[:200])
+        app = None
     seen_ts = 0
     _trace("trigger-watcher start")
     while not stop.is_set():
@@ -235,9 +242,10 @@ def _trigger_watcher(ctx, stop):
         ids = [str(x) for x in row.get("ids", [])]
         _trace("trigger: %s %s" % (row.get("source", "?"), str(row)[:120]))
         try:
-            if ctx.outlook is None:
-                ctx.outlook = _outlook()
-            done, skipped = _journal_ids(ctx.mod, ctx.outlook, set(ids))
+            if app is None:
+                app = _outlook()
+            done, skipped = _journal_ids(ctx.mod, app, set(ids))
+            _trace("trigger-ergebnis: %d abgelegt, %d uebersprungen" % (len(done), len(skipped)))
             _toast("SelectLine Kontaktjournal", _report(done, skipped))
         except Exception as e:
             _trace("trigger: %s" % str(e)[:300])
