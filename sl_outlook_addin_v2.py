@@ -72,7 +72,7 @@ DEFAULT_CONFIG = {
                "fallback_user_env": "SL_USER", "fallback_password_env": "SL_PASSWORD"},
     },
     "ready_timeout_s": 20,
-    "auto_takeover": True,       # close other tenants' clients to reach this one
+    "auto_takeover": False,      # killing clients does NOT rebind the session
     "spool_drain_seconds": 300,  # work queued rows through, tenant by tenant
     "id_status": 2,            # 0-based index in KontaktStatusListe -> 'aufgenommen'
     "richtung_in": "E",        # E-Mail Kontaktart Eingang
@@ -355,6 +355,22 @@ def _spool_flush(cfg: dict, tenant: str, app, addin) -> list:
     return out
 
 
+NOISE_SENDERS = ("notifications@stripe.com", "no.reply@resi.cc", "mailer-daemon",
+                 "postmaster")
+NOISE_DN = "/O=EXCHANGELABS", "/o=ExchangeLabs"
+
+
+def _is_noise(email: str) -> bool:
+    """Exchange internal DN senders and system newsletters are not contacts."""
+    e = (email or "").strip()
+    if not e:
+        return True
+    low = e.lower()
+    if low.startswith(NOISE_DN):
+        return True
+    return any(n in low for n in NOISE_SENDERS)
+
+
 def _journal_payload(row: dict, cfg: dict, app):
     """Write one prepared journal request (from the spool) through COM."""
     subject = str(row.get("subject") or "")[:60]
@@ -413,11 +429,9 @@ def _login_credentials(cfg: dict, want: str, sec: dict):
 
 
 # ---- tenant sessions: reuse the proven sl_com_mcp / sl_tenants machinery ----
+# ---- tenant sessions: the sl_com_mcp / sl_tenants machinery -----------------
 CLIENT_EXE = "AuftragCHSQL.exe"
-TAKEOVER_COOLDOWN = 120.0
-_takeover_fail: dict = {}
-_TENANTS = None          # sl_tenants module (lazy)
-_CONNECT = None          # sl_com_mcp._connect (lazy)
+_TENANTS = None
 
 
 def _log(text: str) -> None:
@@ -433,28 +447,28 @@ def _log(text: str) -> None:
 
 
 def _tenant_libs():
-    """sl_tenants + sl_com_mcp live next to this file (repo checkout).
+    """sl_tenants (client/tenant facts) + sl_com_mcp._connect (session binding).
 
-    sl_com_mcp._connect(mandant, take_over=...) is the session logic proven on
-    nb03: bind the live session, launch the tenant's client
-    ('AuftragChSQL.exe M:<alias>'), and with take_over close the foreign
-    clients so COM ends up bound to the requested tenant. Importing it keeps
-    ONE implementation of the SessionId rules here and in the MCP tools.
+    Proven on nb03: one COM session is registered by the SelectLine add-in with
+    the client that is logged in, and it serves exactly one Mandant. Killing
+    other tenants' client processes does NOT move it (verified 2026-12-17:
+    session kept reporting Mandant=TK with only ASERA clients running), so a
+    station must never force it - it binds what exists and queues the rest.
     """
-    global _TENANTS, _CONNECT
+    global _TENANTS
     if _TENANTS is None:
         if HERE not in sys.path:
             sys.path.insert(0, HERE)
         import sl_com_mcp
         import sl_tenants
-        _TENANTS, _CONNECT = sl_tenants, sl_com_mcp._connect
-    return _TENANTS, _CONNECT
+        _TENANTS = (sl_tenants, sl_com_mcp._connect)
+    return _TENANTS
 
 
 def _client_processes() -> list:
     """[(pid, tenant_alias)] of running clients, from launch args + window title."""
     try:
-        t, _ = _tenant_libs()
+        t, _connect = _tenant_libs()
         return [(c["pid"], (c.get("mandant_arg") or "").upper())
                 for c in t.running_clients(CLIENT_EXE)]
     except Exception as e:
@@ -462,128 +476,67 @@ def _client_processes() -> list:
         return []
 
 
-def _make_tenant_active(want: str, cfg: dict):
-    """Close the clients of OTHER tenants so COM binds to `want`.
-
-    Returns the aliases we closed, for the caller to relaunch afterwards.
-    """
-    want = want.upper()
-    t, _ = _tenant_libs()
-    known = {x.upper() for x in set(cfg["tenants"].values()) | {cfg["default_tenant"]}}
-    procs = t.running_clients(CLIENT_EXE)
-    others = [(c["pid"], (c.get("mandant_arg") or "").upper()) for c in procs
-              if (c.get("mandant_arg") or "").upper() in known
-              and (c.get("mandant_arg") or "").upper() != want]
-    closed = []
-    for pid, alias in others:
-        if t.kill_pid(pid):
-            closed.append(alias)
-            _log("client geschlossen: %s (pid %d) fuer Mandant %s" % (alias, pid, want))
-        time.sleep(1.0)
-    if not any((c.get("mandant_arg") or "").upper() == want for c in procs):
-        try:
-            t.launch(t.load(), want)
-        except Exception as e:
-            _log("client start %s: %s" % (want, str(e)[:140]))
-    return closed
-
-
-def _restore_clients(aliases: list) -> None:
-    """Restart clients a takeover closed, so the user keeps their sessions."""
-    try:
-        t, _ = _tenant_libs()
-        tcfg = t.load()
-    except Exception as e:
-        _log("client restore lib: %s" % str(e)[:140])
-        return
-    running = {a for _pid, a in _client_processes()}
-    for alias in sorted(set(a for a in aliases if a)):
-        if alias in running:
-            continue
-        try:
-            t.launch(tcfg, alias)
-            _log("client wieder gestartet: %s" % alias)
-        except Exception as e:
-            _log("client restore %s: %s" % (alias, str(e)[:140]))
-
-
-def _attach(want: str, cfg: dict, takeover: bool = False):
-    """Bind the COM session serving `want` (launches its client if absent).
-
-    sl_com_mcp._connect raises TenantNotActive when a foreign tenant owns the
-    session, SessionStale when dc01 rejects the SessionId (Outlook must
-    re-register it). Both map to 'not writable now' for the caller.
-    """
+def _attach(want: str, cfg: dict):
+    """Bind the COM session serving `want`; launches that tenant's client if
+    no client is running at all. Raises nothing - returns (app, error)."""
     _t, connect = _tenant_libs()
     try:
-        app = connect(want, timeout=int(cfg["ready_timeout_s"]), take_over=takeover)
-        return app, None
+        return connect(want, timeout=int(cfg["ready_timeout_s"]), take_over=False), None
     except Exception as e:
-        text = str(e)
-        if "TenantNotActive" in type(e).__name__ or "fremd" in text.lower() \
-                or "Mandant" in text:
-            return None, text[:220]
-        return None, text[:220]
+        return None, str(e)[:220]
 
 
 def _spawn(want: str, cfg: dict):
-    """Kept for callers: plain attach without touching other tenants' clients."""
+    """Kept for callers of the old signature."""
     return _attach(want, cfg)
 
 
 def _warm_instance(want: str, cfg: dict) -> None:
-    app, err, _closed = _instance_for(want, cfg)
+    app, err = _attach(want, cfg)
     _log("%s: %s" % (want, err or "online (Benutzer %s)" % _safe(app, "Benutzer")))
 
 
-def _instance_for(want: str, cfg: dict, takeover: bool = False):
-    """Live instance for one tenant. Returns (app, error, closed_aliases).
+def _instance_for(want: str, cfg: dict):
+    """Live instance for one tenant: (app, error, tenant_the_session_serves).
 
-    takeover=True closes the other tenants' clients (and the caller restores
-    them) so the wanted tenant becomes reachable - this is what makes the
-    station multi-tenant: a mail for ASERA is journaled in ASERA even while
-    the TK client runs.
+    The error for a foreign tenant names the Mandant the session DOES serve -
+    that is what the spool row and the tray status show, so the queue is
+    self-explanatory instead of a silent 'client not active'.
     """
     want = want.upper()
     app = INSTANCES.get(want)
     if app is not None and _safe(app, "ApplicationReady") is True \
             and str(_safe(app, "Mandant") or "").strip().upper() == want:
-        return app, None, []
+        return app, None, want
     INSTANCES.pop(want, None)
     app, err = _attach(want, cfg)
     if app is not None:
         INSTANCES[want] = app
-        return app, None, []
-    closed = []
-    if takeover:
-        stamp, msg = _takeover_fail.get(want, (0.0, ""))
-        if time.time() - stamp < TAKEOVER_COOLDOWN:
-            return None, "Takeover-Cooldown: %s" % msg, []
-        closed = _make_tenant_active(want, cfg)
-        deadline = time.time() + cfg["ready_timeout_s"] + 10
-        while time.time() < deadline:
-            # take_over=True: Pool.ensure closes the foreign clients, drops the
-            # cached apps and re-binds - the session follows the surviving client.
-            app, err = _attach(want, cfg, takeover=True)
-            if app is not None:
-                break
-            time.sleep(2.0)
-        if app is None:
-            _takeover_fail[want] = (time.time(), err or "?")
-            return None, err, closed
-        INSTANCES[want] = app
-        _takeover_fail.pop(want, None)
-        _log("Mandant %s uebernommen (closed %s)" % (want, closed))
-        return app, None, closed
-    return None, err, []
+        return app, None, want
+    serving = ""
+    try:
+        t, _connect = _tenant_libs()
+        serving = t.Pool(_tenant_cfg(), _secrets()).active()
+    except Exception:
+        pass
+    return None, err, serving
+
+
+def _tenant_cfg() -> dict:
+    try:
+        t, _connect = _tenant_libs()
+        return t.load()
+    except Exception:
+        return {}
 
 
 def drain_spools(cfg: dict, addin) -> list:
-    """Journal queued rows for every tenant that has them.
+    """Journal queued rows for every tenant whose session is reachable.
 
-    Each tenant's spool is worked while that tenant owns the COM session
-    (takeover), then the other tenants' clients are restarted. Ledger/SELECT
-    dedup keeps this idempotent, so a failed run leaves the rows queued.
+    Binding is read-only with respect to the user's clients: a tenant whose
+    COM session serves a different Mandant stays queued, and its row records
+    that fact. Nothing here kills a client - the session is owned by the
+    SelectLine add-in, not by the client process (verified 2026-12-17).
     """
     out = []
     for want in sorted(set(cfg["tenants"].values()) | {cfg["default_tenant"]}):
@@ -594,14 +547,13 @@ def drain_spools(cfg: dict, addin) -> list:
             n = sum(1 for line in fh if line.strip())
         if not n:
             continue
-        app, err, closed = _instance_for(want, cfg, takeover=True)
+        app, err, serving = _instance_for(want, cfg)
         if app is None:
-            out.append("Spool %s: %s (%d Zeilen)" % (want, err, n))
-            _restore_clients(closed)
+            out.append("Spool %s: %d Zeilen warten (Sitzung dient %s)"
+                       % (want, n, serving or "?"))
             continue
         flushed = _spool_flush(cfg, want, app, addin)
         out.append("Spool %s: %d abgelegt" % (want, len(flushed)))
-        _restore_clients(closed)
     return out
 
 
@@ -688,7 +640,7 @@ class SelectLineJournalAddin:
         cfg = _cfg()
         report = []
         for want in sorted(set(cfg["tenants"].values())):
-            app, err, _closed = _instance_for(want, cfg)
+            app, err, _serving = _instance_for(want, cfg)
             report.append("%s: %s" % (want, err or "online (Benutzer %s)" %
                                       _safe(app, "Benutzer")))
         _msg("SelectLine Instanzen", "\n".join(report))
@@ -737,19 +689,21 @@ class SelectLineJournalAddin:
             if hit:
                 return True, "%s: bereits abgelegt (%s, %s)" % (
                     subject, hit.get("guid") or "?", hit.get("ts", "")[:10])
-        app, err, closed = _instance_for(want, cfg, takeover=cfg.get("auto_takeover", True))
+        app, err, serving = _instance_for(want, cfg)
         if app is None:
-            # Tenant client not active (and takeover did not yield it): queue it.
-            if closed:
-                _restore_clients(closed)
-                closed = []
+            if _is_noise(sender):
+                return True, "%s: Systemabsender, nicht abgelegt" % subject
+            # The COM session serves another Mandant: queue it with the reason,
+            # and drain_spools writes it when that session becomes available.
             row = {"tenant": want, "entry_id": entry, "richtung": richtung,
                    "subject": str(mail.Subject or "")[:160], "email": sender,
                    "body": str(mail.Body or "")[:8000], "datum": datum.isoformat(),
                    "pfad": _save_msg(mail, cfg) if cfg["save_msg"] else "",
-                   "adress_id": None}
+                   "adress_id": None, "waiting_for": want,
+                   "session_serves": serving or "?"}
             path = _spool_append(cfg, want, row)
-            return True, "%s: vorgemerkt für %s (%s)" % (subject, want, path)
+            return True, "%s: vorgemerkt fuer %s (Sitzung dient %s) - %s" % (
+                subject, want, serving or "?", path)
         flushed = _spool_flush(cfg, want, app, self)
         adress_id, matched = _find_address(app, sender, name)
         if adress_id is None:
@@ -773,20 +727,14 @@ class SelectLineJournalAddin:
                                            richtung, body, int(cfg["id_status"]),
                                            int(cfg["privat_kontakt"]), pfad, datum, False)
         except Exception as e:
-            if closed:
-                _restore_clients(closed)
             return False, "%s: COM-Fehler %s" % (subject, str(e)[:160])
         if not guid:
-            if closed:
-                _restore_clients(closed)
             return False, "%s: EMailKontaktAnlegen ohne GUID" % subject
         if _dedup is not None:
             _dedup.record(cfg, want, entry, richtung, guid, adress_id, str(mail.Subject or ""))
         line = "%s -> Adresse %s, Mandant %s, %s" % (subject, adress_id, want, guid)
         if flushed:
             line += "\n+ Spool %s: %s" % (want, "; ".join(flushed[:6]))
-        if closed:
-            _restore_clients(closed)
         return True, line
 
 

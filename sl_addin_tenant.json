@@ -11,6 +11,6 @@
   "privat_kontakt": 0,
   "confirm": false,
   "auto_read": true,
-  "auto_takeover": true,
+  "auto_takeover": false,
   "spool_drain_seconds": 300
 }
