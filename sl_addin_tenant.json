@@ -12,5 +12,7 @@
   "confirm": false,
   "auto_read": true,
   "auto_takeover": false,
+  "auto_switch": true,
+  "switch_timeout_s": 90,
   "spool_drain_seconds": 300
 }

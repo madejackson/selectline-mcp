@@ -73,6 +73,8 @@ DEFAULT_CONFIG = {
     },
     "ready_timeout_s": 20,
     "auto_takeover": False,      # killing clients does NOT rebind the session
+    "auto_switch": True,         # drain switches the Mandant with GetMandant
+    "switch_timeout_s": 90,      # how long to wait for the switch to settle
     "spool_drain_seconds": 300,  # work queued rows through, tenant by tenant
     "id_status": 2,            # 0-based index in KontaktStatusListe -> 'aufgenommen'
     "richtung_in": "E",        # E-Mail Kontaktart Eingang
@@ -561,15 +563,16 @@ def _spool_drop_noise(cfg: dict, tenant: str) -> int:
 
 
 def drain_spools(cfg: dict, addin) -> list:
-    """Journal queued rows for every tenant whose session is reachable.
+    """Journal queued rows for every tenant, switching the session on demand.
 
-    Binding is read-only with respect to the user's clients: a tenant whose
-    COM session serves a different Mandant stays queued, and its row records
-    that fact. Nothing here kills a client - the session is owned by the
-    SelectLine add-in, not by the client process (verified 2026-12-17).
+    A tenant whose rows are queued gets the silent Mandant switch
+    (`GetMandant`, no user interaction); rows for the tenant the session served
+    before are left queued and the queue drains on the next run. Nothing here
+    kills a client.
     """
     out = []
-    for want in sorted(set(cfg["tenants"].values()) | {cfg["default_tenant"]}):
+    tenants = sorted(set(cfg["tenants"].values()) | {cfg["default_tenant"]})
+    for want in tenants:
         path = _spool_path(cfg, want)
         if not os.path.exists(path):
             continue
@@ -585,6 +588,11 @@ def drain_spools(cfg: dict, addin) -> list:
             if not n:
                 continue
         app, err, serving = _instance_for(want, cfg)
+        if app is None and cfg.get("auto_switch", True):
+            served, msg = _switch_session(want, cfg)
+            _log("drain switch %s: %s" % (want, msg))
+            out.append("Sitzungswechsel: %s" % msg)
+            app, err, serving = _instance_for(want, cfg)
         if app is None:
             out.append("Spool %s: %d Zeilen warten (Sitzung dient %s)"
                        % (want, n, serving or "?"))
@@ -597,53 +605,80 @@ def drain_spools(cfg: dict, addin) -> list:
 MODULE_SERVICE = "SelectLine.ModuleService.exe"
 CLIENT_DIR = r"C:\Program Files (x86)\SelectLineSQL"
 _NO_WINDOW = getattr(__import__("subprocess"), "CREATE_NO_WINDOW", 0)
+SWITCH_TIMEOUT_SECONDS = 90
 
 
-def _known_aliases(cfg: dict) -> set:
-    """Tenant codes the config knows - the only clients a switch may close."""
-    return {t.upper() for t in set(cfg["tenants"].values()) | {cfg["default_tenant"]}}
+def _session_mandant() -> str:
+    """Mandant the COM session serves right now, from a fresh proxy.
+
+    A new Dispatch per call keeps polling independent of the apartment that
+    created the long-lived instance, so the poll loop never depends on the
+    thread that is blocked inside GetMandant."""
+    try:
+        import win32com.client as wc
+        return str(wc.Dispatch("XFakt.App").Mandant() or "").strip().upper()
+    except Exception:
+        return ""
 
 
-def _switch_session(want: str, cfg: dict) -> str:
-    """On-demand Mandant switch.
+def _get_mandant_blocking(want: str, cfg: dict) -> None:
+    """Call GetMandant on the calling thread. It is modal and blocks until the
+    Mandant selection completes, so it runs on its own STA thread."""
+    import pythoncom
+    pythoncom.CoInitialize()
+    try:
+        app = _tenant_libs()[1]("", timeout=int(cfg["ready_timeout_s"]), take_over=False)
+        app.GetMandant(want, 1)
+    finally:
+        pythoncom.CoUninitialize()
 
-    Verified nb03 2026-12-17: two AuftragCHSQL.exe processes (M:ASERA and
-    M:TK) run at once and each spawns its own SelectLine.ModuleService, but
-    every Dispatch reports the SAME Mandant - the COM session is picked once
-    per user and Login()/LogoutIntern()/SetLogonOk() cannot move it. The
-    supported switch is the Mandant selection dialog, i.e. GetMandant().
-    It is modal, so call it from the station's worker thread: the user picks
-    the Mandant there and the session follows.
 
-    Returns the message for the user.
+def _switch_session(want: str, cfg: dict) -> tuple:
+    """Switch the COM session to one Mandant - no user interaction.
+
+    Verified nb03 2026-12-17: GetMandant("ASERA", 1) moved the session from TK
+    to ASERA by itself ("start mandant='ASERA' benutzer='mr' ready=True").
+    Login(), LogoutIntern(), SetLogonOk(), LoginIntern() and the client start
+    alias M: do NOT move it; two clients (M:ASERA + M:TK) run in parallel but
+    every Dispatch reports the same Mandant, so exactly one tenant is served
+    at a time and the switch is on demand.
+
+    GetMandant is modal (a second call in the same process blocked >60 s), so
+    it runs on its own thread while this thread polls Mandant().
+    Returns (served_tenant, message).
     """
     want = want.upper()
-    t, _connect = _tenant_libs()
-    msgs = []
+    now = _session_mandant()
+    if now == want:
+        return want, "%s ist bereits aktiv" % want
     running = dict(_client_processes())
+    msgs = []
     if not any(a == want for a in running.values()):
         if _launch_visible(want):
             msgs.append("Client %s gestartet" % want)
         else:
             msgs.append("Client %s konnte nicht gestartet werden" % want)
-    try:
-        app = _connect(want, timeout=cfg["ready_timeout_s"], take_over=False)
-    except Exception as e:
-        msgs.append("SelectLine nicht verbunden: %s" % str(e)[:120])
-        return "\n".join(msgs)
-    serving = str(_safe(app, "Mandant") or "")
-    msgs.append("Sitzung dient gerade %s" % serving)
-    if serving.upper() == want:
-        msgs.append("%s ist bereits aktiv" % want)
-        return "\n".join(msgs)
-    msgs.append("Mandant-Auswahl wird geoeffnet - %s waehlen." % want)
-    try:
-        app.GetMandant(want, 1)
-    except Exception as e:
-        msgs.append("GetMandant: %s" % str(e)[:120])
-    now = str(_safe(app, "Mandant") or "")
-    msgs.append("Sitzung dient jetzt %s" % now)
-    return "\n".join(msgs)
+    msgs.append("Sitzung dient %s -> Wechsel nach %s" % (now or "?", want))
+    import threading
+    th = threading.Thread(target=_get_mandant_blocking, args=(want, cfg), daemon=True)
+    th.start()
+    deadline = time.time() + float(cfg.get("switch_timeout_s", SWITCH_TIMEOUT_SECONDS))
+    while time.time() < deadline:
+        served = _session_mandant()
+        if served == want:
+            INSTANCES[want] = _tenant_libs()[1]("", timeout=int(cfg["ready_timeout_s"]),
+                                                take_over=False)
+            msgs.append("Sitzung dient jetzt %s" % want)
+            return want, " | ".join(msgs)
+        th.join(1.0)
+    msgs.append("Wechsel nach %s nicht bestaetigt (Sitzung dient %s)"
+                % (want, _session_mandant() or "?"))
+    return _session_mandant(), " | ".join(msgs)
+
+
+def _known_aliases(cfg: dict) -> set:
+    """Tenant codes the config knows - the only clients a switch may close."""
+    return {t.upper() for t in set(cfg["tenants"].values()) | {cfg["default_tenant"]}}
 
 
 def _launch_visible(alias: str) -> bool:

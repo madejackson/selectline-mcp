@@ -882,7 +882,7 @@ def _tray_tip(cfg) -> str:
                spool, done))
 
 
-SPool_DRAIN_MIN = 300
+SPOOL_DRAIN_MIN = 300
 
 
 def _drain_task(ctx):
@@ -947,19 +947,14 @@ def _msg(title, text, yes=False):
 
 
 def _switch_task(ctx, want):
-    """Explicit, user-clicked session switch (closes the other tenant's client
-    + the ModuleService session proxy, starts the wanted client visibly)."""
+    """Silent Mandant switch (no dialog for the user). GetMandant runs on its
+    own STA thread inside the add-in; this thread only reports the result."""
     cfg = ctx.mod._cfg()
-    if not _msg("SelectLine Sitzungswechsel",
-                "Mandant %s soll die COM-Sitzung uebernehmen.\n\n"
-                "Dafuer werden der Client des anderen Mandanten und der "
-                "SelectLine ModuleService (Sitzung-Proxy) beendet und der "
-                "Client %s gestartet.\n\nFortfahren?" % (want, want), yes=True):
-        _trace("switch %s abgebrochen" % want)
-        return
-    text = ctx.mod._switch_session(want, cfg)
-    _trace("switch %s: %s" % (want, text.replace("\n", " | ")[:400]))
-    _toast("SelectLine Sitzungswechsel %s" % want, text)
+    served, text = ctx.mod._switch_session(want, cfg)
+    _trace("switch %s: %s" % (want, text[:400]))
+    _toast("SelectLine Sitzung %s" % served, text)
+    if served == want.upper():
+        ACTION_Q.put(lambda: _drain_task(ctx))
 
 
 def _tray_manual(ctx):
