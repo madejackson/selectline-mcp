@@ -605,35 +605,44 @@ def _known_aliases(cfg: dict) -> set:
 
 
 def _switch_session(want: str, cfg: dict) -> str:
-    """On-demand tenant switch: close the session owner and start the wanted
-    tenant's client on the interactive desktop.
+    """On-demand Mandant switch.
 
-    Verified nb03 2026-12-17: XFakt.App is not in the Running Object Table,
-    every Dispatch inherits the user's session on dc01 (one Mandant), and
-    Login()/LoginIntern()/SetLogonOk() cannot move it. The session lives in
-    SelectLine.ModuleService, which outlives its client, so a switch must end
-    the proxy AND the foreign client, then launch the wanted tenant's client
-    visibly: log in there, restart Outlook (the official add-in re-registers
-    the session), and queued spool rows drain automatically.
+    Verified nb03 2026-12-17: two AuftragCHSQL.exe processes (M:ASERA and
+    M:TK) run at once and each spawns its own SelectLine.ModuleService, but
+    every Dispatch reports the SAME Mandant - the COM session is picked once
+    per user and Login()/LogoutIntern()/SetLogonOk() cannot move it. The
+    supported switch is the Mandant selection dialog, i.e. GetMandant().
+    It is modal, so call it from the station's worker thread: the user picks
+    the Mandant there and the session follows.
+
+    Returns the message for the user.
     """
     want = want.upper()
     t, _connect = _tenant_libs()
-    import subprocess
     msgs = []
-    known = _known_aliases(cfg)
-    for pid, alias in _client_processes():
-        if alias in known and alias != want:
-            t.kill_pid(pid)
-            msgs.append("Client %s geschlossen (pid %d)" % (alias, pid))
+    running = dict(_client_processes())
+    if not any(a == want for a in running.values()):
+        if _launch_visible(want):
+            msgs.append("Client %s gestartet" % want)
+        else:
+            msgs.append("Client %s konnte nicht gestartet werden" % want)
     try:
-        subprocess.run(["taskkill", "/IM", MODULE_SERVICE, "/F"], capture_output=True,
-                       text=True, timeout=20, creationflags=_NO_WINDOW)
-        msgs.append("ModuleService beendet (Sitzung-Proxy)")
+        app = _connect(want, timeout=cfg["ready_timeout_s"], take_over=False)
     except Exception as e:
-        msgs.append("ModuleService: %s" % str(e)[:80])
-    ok = _launch_visible(want)
-    msgs.append("Client %s %s" % (want, "gestartet" if ok else "start FEHLER"))
-    msgs.append(" dort einloggen, Outlook neu starten - Spool %s draint danach." % want)
+        msgs.append("SelectLine nicht verbunden: %s" % str(e)[:120])
+        return "\n".join(msgs)
+    serving = str(_safe(app, "Mandant") or "")
+    msgs.append("Sitzung dient gerade %s" % serving)
+    if serving.upper() == want:
+        msgs.append("%s ist bereits aktiv" % want)
+        return "\n".join(msgs)
+    msgs.append("Mandant-Auswahl wird geoeffnet - %s waehlen." % want)
+    try:
+        app.GetMandant(want, 1)
+    except Exception as e:
+        msgs.append("GetMandant: %s" % str(e)[:120])
+    now = str(_safe(app, "Mandant") or "")
+    msgs.append("Sitzung dient jetzt %s" % now)
     return "\n".join(msgs)
 
 
