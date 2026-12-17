@@ -10,5 +10,7 @@
   "spool_dir": "%LOCALAPPDATA%\\SelectLineJournal",
   "privat_kontakt": 0,
   "confirm": false,
-  "auto_read": true
+  "auto_read": true,
+  "auto_takeover": true,
+  "spool_drain_seconds": 300
 }

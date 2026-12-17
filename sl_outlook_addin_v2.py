@@ -72,6 +72,8 @@ DEFAULT_CONFIG = {
                "fallback_user_env": "SL_USER", "fallback_password_env": "SL_PASSWORD"},
     },
     "ready_timeout_s": 20,
+    "auto_takeover": True,       # close other tenants' clients to reach this one
+    "spool_drain_seconds": 300,  # work queued rows through, tenant by tenant
     "id_status": 2,            # 0-based index in KontaktStatusListe -> 'aufgenommen'
     "richtung_in": "E",        # E-Mail Kontaktart Eingang
     "richtung_out": "A",       # Ausgang
@@ -410,12 +412,101 @@ def _login_credentials(cfg: dict, want: str, sec: dict):
     return user, pw
 
 
-def _spawn(want: str, cfg: dict):
-    """Activate a fresh XFakt.App, wait for ready, log in, verify Mandant.
+CLIENT_EXE = "AuftragCHSQL.exe"
+CLIENT_DIR = r"C:\Program Files (x86)\SelectLineSQL"
+NO_WINDOW = 0x08000000
+TAKEOVER_COOLDOWN = 120.0
+_takeover_fail: dict = {}
 
-    Returns (app, error). Each COM activation spawns its own AuftragsCHSQL
-    process, so two tenants = two live instances.
+
+def _client_processes() -> list:
+    """[(pid, tenant_alias)] for running SelectLine clients.
+
+    The alias comes from the launch argument 'M:<alias>'; a client started
+    without it shows its tenant in the window title, which we cannot read from
+    here, so such processes are reported with alias ''.
     """
+    import re
+    import subprocess
+    cmd = ("Get-CimInstance Win32_Process -Filter \"Name='AuftragCHSQL.exe'\" "
+           "| ForEach-Object { \"%d|%s\" -f $_.ProcessId, $_.CommandLine }")
+    try:
+        out = subprocess.run(["powershell", "-NoProfile", "-Command", cmd],
+                             capture_output=True, text=True, timeout=25,
+                             creationflags=NO_WINDOW).stdout
+    except Exception as e:
+        _log("client prozesse: %s" % str(e)[:120])
+        return []
+    procs = []
+    for line in out.splitlines():
+        pid, _, cmdline = line.partition("|")
+        if not pid.strip().isdigit():
+            continue
+        m = re.search(r"M:(\w+)", cmdline or "")
+        procs.append((int(pid.strip()), (m.group(1).upper() if m else "")))
+    return procs
+
+
+def _kill_client(pid: int) -> bool:
+    import subprocess
+    try:
+        subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True,
+                       text=True, timeout=25, creationflags=NO_WINDOW)
+        return True
+    except Exception as e:
+        _log("client kill %d: %s" % (pid, str(e)[:120]))
+        return False
+
+
+def _launch_client(alias: str) -> bool:
+    """Start the client for one tenant (no window from our process, detached)."""
+    import subprocess
+    exe = os.path.join(CLIENT_DIR, CLIENT_EXE)
+    if not os.path.exists(exe):
+        _log("client exe fehlt: %s" % exe)
+        return False
+    try:
+        subprocess.Popen([exe, "M:%s" % alias], cwd=CLIENT_DIR,
+                         creationflags=subprocess.DETACHED_PROCESS
+                         | subprocess.CREATE_NEW_PROCESS_GROUP)
+        _log("client gestartet: M:%s" % alias)
+        return True
+    except Exception as e:
+        _log("client start M:%s: %s" % (alias, str(e)[:120]))
+        return False
+
+
+def _make_tenant_active(want: str, cfg: dict):
+    """Ensure the ONLY running client serves `want`, so COM activation binds to
+    it. Returns the aliases of clients we closed (for restoration later).
+
+    One client process registers one COM session, and Dispatch('XFakt.App')
+    cannot choose which one - with two tenants running, one is unreachable.
+    Making the wanted tenant the single client is what makes the station
+    genuinely multi-tenant; the closed clients are restarted afterwards.
+    """
+    want = want.upper()
+    procs = _client_processes()
+    others = [(pid, alias) for pid, alias in procs if alias and alias != want]
+    mine = [pid for pid, alias in procs if alias == want]
+    closed = []
+    for pid, alias in others:
+        if _kill_client(pid):
+            closed.append(alias)
+            _log("client geschlossen: %s (pid %d) fuer Mandant %s" % (alias, pid, want))
+    if not mine:
+        _launch_client(want)
+    return closed
+
+
+def _restore_clients(aliases: list) -> None:
+    """Restart clients the takeover closed, so the user keeps their sessions."""
+    for alias in sorted(set(a for a in aliases if a)):
+        _launch_client(alias)
+
+
+def _attach(want: str, cfg: dict):
+    """Activate XFakt.App, wait ready, log in, verify Mandant == want."""
     sec = _secrets()
     try:
         app = wc.Dispatch("XFakt.App")
@@ -424,65 +515,108 @@ def _spawn(want: str, cfg: dict):
     deadline = time.time() + cfg["ready_timeout_s"]
     ready = False
     while time.time() < deadline:
-        if _safe(app, "ApplicationReady"):
+        if _safe(app, "ApplicationReady") is True:
             ready = True
             break
         time.sleep(1.5)
     if not ready:
-        return None, ("SelectLine-Client nicht bereit innerhalb %ds - Client "
-                      "(Mandant %s) starten" % (cfg["ready_timeout_s"], want))
+        return None, ("SelectLine-Client nicht bereit innerhalb %ds (laufende Clients: %s)"
+                      % (cfg["ready_timeout_s"], _client_processes() or "keine"))
+    mandant = str(_safe(app, "Mandant") or "").strip().upper()
+    if mandant != want.upper():
+        return None, ("COM-Sitzung dient Mandant %s, nicht %s" % (mandant or "?", want))
     user, pw = _login_credentials(cfg, want, sec)
+    if _safe(app, "LoginReady") is True:
+        return app, None
     if not user:
-        return None, "Keine Zugangsdaten für Mandant %s (secrets.env)" % want
+        return None, "Keine Zugangsdaten fuer Mandant %s (secrets.env)" % want
     forms = [(user, pw), ("%s\\%s" % (want, user), pw), (user.lower(), pw)]
     for args in forms:
         try:
             ok = app.Login(*args)
         except Exception:
             ok = False
-        if ok and str(_safe(app, "Mandant") or "").upper() == want.upper():
+        if ok and str(_safe(app, "Mandant") or "").strip().upper() == want.upper():
             return app, None
-        if str(_safe(app, "Mandant") or "").upper() == want.upper():
-            return app, None
-    got = str(_safe(app, "Mandant") or "?")
-    return None, ("Login für Mandant %s fehlgeschlagen (Client zeigt %s). "
-                  "Instanz für %s im Client manuell einloggen." % (want, got, want))
+    if str(_safe(app, "Mandant") or "").strip().upper() == want.upper():
+        return app, None
+    return None, ("Login fuer Mandant %s fehlgeschlagen (Client zeigt %s)"
+                  % (want, str(_safe(app, "Mandant") or "?")))
+
+
+def _spawn(want: str, cfg: dict):
+    """Kept for callers: plain attach without touching other tenants' clients."""
+    return _attach(want, cfg)
 
 
 def _warm_instance(want: str, cfg: dict) -> None:
-    """Establish the connection for one tenant; failures only go to the log."""
-    app, err = _instance_for(want, cfg)
+    app, err, _closed = _instance_for(want, cfg)
     _log("%s: %s" % (want, err or "online (Benutzer %s)" % _safe(app, "Benutzer")))
 
 
-def _log(text: str) -> None:
-    """Append to the add-in log. No console, no child process - Outlook owns
-    the desktop; a spawned shell would flash a terminal window."""
-    d = DEFAULT_CONFIG["msg_dir"]
-    try:
-        os.makedirs(d, exist_ok=True)
-        with open(os.path.join(d, "addin.log"), "a", encoding="utf-8") as fh:
-            fh.write("%s %s\n" % (dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), text))
-    except OSError:
-        pass
+def _instance_for(want: str, cfg: dict, takeover: bool = False):
+    """Live instance for one tenant.
 
-
-def _instance_for(want: str, cfg: dict):
-    """Live instance whose Mandant() == want, spawning one if needed."""
+    Returns (app, error, closed_aliases). takeover=True closes other tenants'
+    clients (and restarts them after the caller is done) so the wanted tenant
+    becomes reachable - the live journal path uses takeover=False and spools.
+    """
     want = want.upper()
     app = INSTANCES.get(want)
-    if app is not None and _safe(app, "ApplicationReady") \
-            and str(_safe(app, "Mandant") or "").upper() == want:
-        return app, None
+    if app is not None and _safe(app, "ApplicationReady") is True \
+            and str(_safe(app, "Mandant") or "").strip().upper() == want:
+        return app, None, []
     INSTANCES.pop(want, None)
-    app, err = _spawn(want, cfg)
+    app, err = _attach(want, cfg)
     if app is not None:
         INSTANCES[want] = app
-        try:  # keep the COM object registered for the Outlook session
-            pythoncom.AddTypelibCache  # noqa: B018 (no-op touch, no side effects)
-        except Exception:
-            pass
-    return app, err
+        return app, None, []
+    closed = []
+    if takeover:
+        stamp, msg = _takeover_fail.get(want, (0.0, ""))
+        if time.time() - stamp < TAKEOVER_COOLDOWN:
+            return None, "Takeover-Cooldown: %s" % msg, []
+        closed = _make_tenant_active(want, cfg)
+        deadline = time.time() + cfg["ready_timeout_s"]
+        while time.time() < deadline:
+            app, err = _attach(want, cfg)
+            if app is not None:
+                break
+            time.sleep(2.0)
+        if app is None:
+            _takeover_fail[want] = (time.time(), err or "?")
+            return None, err, closed
+        INSTANCES[want] = app
+        _takeover_fail.pop(want, None)
+        return app, None, closed
+    return None, err, []
+
+
+def drain_spools(cfg: dict, addin) -> list:
+    """Journal queued rows for every tenant that has them.
+
+    Each tenant's spool is worked while that tenant is the only client running
+    (takeover), then the other tenants' clients are restarted. Ledger/SELECT
+    dedup keeps this idempotent, so a failed run leaves the rows queued.
+    """
+    out = []
+    for want in sorted(set(cfg["tenants"].values()) | {cfg["default_tenant"]}):
+        path = _spool_path(cfg, want)
+        if not os.path.exists(path):
+            continue
+        with open(path, encoding="utf-8") as fh:
+            n = sum(1 for line in fh if line.strip())
+        if not n:
+            continue
+        app, err, closed = _instance_for(want, cfg, takeover=True)
+        if app is None:
+            out.append("Spool %s: %s (%d Zeilen)" % (want, err, n))
+            _restore_clients(closed)
+            continue
+        flushed = _spool_flush(cfg, want, app, addin)
+        out.append("Spool %s: %d abgelegt" % (want, len(flushed)))
+        _restore_clients(closed)
+    return out
 
 
 def _status_lines(cfg: dict) -> str:
@@ -495,6 +629,16 @@ def _status_lines(cfg: dict) -> str:
             lines.append("%s: Mandant=%s Benutzer=%s ready=%s" %
                          (want, _safe(app, "Mandant"), _safe(app, "Benutzer"),
                           _safe(app, "ApplicationReady")))
+    procs = _client_processes()
+    lines.append("Clients: %s" % (", ".join("pid%s=%s" % (pid, alias or "?")
+                                            for pid, alias in procs) or "keine"))
+    for tenant in sorted(set(cfg["tenants"].values()) | {cfg["default_tenant"]}):
+        try:
+            with open(_spool_path(cfg, tenant), encoding="utf-8") as fh:
+                n = sum(1 for line in fh if line.strip())
+        except OSError:
+            n = 0
+        lines.append("Spool %s: %d" % (tenant, n))
     return "\n".join(lines)
 
 
@@ -558,7 +702,7 @@ class SelectLineJournalAddin:
         cfg = _cfg()
         report = []
         for want in sorted(set(cfg["tenants"].values())):
-            app, err = _instance_for(want, cfg)
+            app, err, _closed = _instance_for(want, cfg)
             report.append("%s: %s" % (want, err or "online (Benutzer %s)" %
                                       _safe(app, "Benutzer")))
         _msg("SelectLine Instanzen", "\n".join(report))
@@ -607,9 +751,12 @@ class SelectLineJournalAddin:
             if hit:
                 return True, "%s: bereits abgelegt (%s, %s)" % (
                     subject, hit.get("guid") or "?", hit.get("ts", "")[:10])
-        app, err = _instance_for(want, cfg)
+        app, err, closed = _instance_for(want, cfg, takeover=cfg.get("auto_takeover", True))
         if app is None:
-            # Tenant client is not active: queue it, journal it when it is.
+            # Tenant client not active (and takeover did not yield it): queue it.
+            if closed:
+                _restore_clients(closed)
+                closed = []
             row = {"tenant": want, "entry_id": entry, "richtung": richtung,
                    "subject": str(mail.Subject or "")[:160], "email": sender,
                    "body": str(mail.Body or "")[:8000], "datum": datum.isoformat(),
@@ -640,14 +787,20 @@ class SelectLineJournalAddin:
                                            richtung, body, int(cfg["id_status"]),
                                            int(cfg["privat_kontakt"]), pfad, datum, False)
         except Exception as e:
+            if closed:
+                _restore_clients(closed)
             return False, "%s: COM-Fehler %s" % (subject, str(e)[:160])
         if not guid:
+            if closed:
+                _restore_clients(closed)
             return False, "%s: EMailKontaktAnlegen ohne GUID" % subject
         if _dedup is not None:
             _dedup.record(cfg, want, entry, richtung, guid, adress_id, str(mail.Subject or ""))
         line = "%s -> Adresse %s, Mandant %s, %s" % (subject, adress_id, want, guid)
         if flushed:
             line += "\n+ Spool %s: %s" % (want, "; ".join(flushed[:6]))
+        if closed:
+            _restore_clients(closed)
         return True, line
 
 

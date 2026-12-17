@@ -823,7 +823,7 @@ NIF_MESSAGE, NIF_ICON, NIF_TIP = 0x1, 0x2, 0x4
 NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
 MF_STRING, MF_SEPARATOR = 0x0, 0x1
 TPM_RIGHTBUTTON = 0x2
-ID_TRAY_JOURNAL, ID_TRAY_STATUS, ID_TRAY_QUIT = 1, 2, 3
+ID_TRAY_JOURNAL, ID_TRAY_STATUS, ID_TRAY_QUIT, ID_TRAY_DRAIN = 1, 2, 3, 4
 
 
 def _tray_icon_path(kind: str) -> str:
@@ -881,6 +881,54 @@ def _tray_tip(cfg) -> str:
                spool, done))
 
 
+SPool_DRAIN_MIN = 300
+
+
+def _drain_task(ctx):
+    """Work the queued spools on the STA action thread (COM + takeover here)."""
+    cfg = ctx.mod._cfg()
+    addin = ctx.mod.SelectLineJournalAddin()
+    _trace("spool-drain start")
+    try:
+        out = ctx.mod.drain_spools(cfg, addin)
+    except Exception as e:
+        _trace("spool-drain: %s" % str(e)[:300])
+        out = ["Fehler: %s" % str(e)[:200]]
+    text = "\n".join(out) or "Keine Warteaufnahmen."
+    _trace("spool-drain: %s" % text.replace("\n", " | ")[:400])
+    _toast("SelectLine Spool", text)
+
+
+def _drain_worker(ctx, stop):
+    """Periodic spool drain. The station, not the user, empties the queues:
+    each tenant gets a takeover window, writes its rows, then the other
+    tenants' clients are restarted."""
+    while not stop.is_set():
+        interval = ctx.mod._cfg().get("spool_drain_seconds", SPool_DRAIN_MIN)
+        if stop.wait(max(60, int(interval))):
+            return
+        cfg = ctx.mod._cfg()
+        pending = _spool_pending(cfg)
+        if pending:
+            _trace("spool-drain faellig: %s" % pending)
+            ACTION_Q.put(lambda: _drain_task(ctx))
+
+
+def _spool_pending(cfg) -> str:
+    d = cfg.get("spool_dir") or cfg.get("msg_dir")
+    parts = []
+    for tenant in sorted(set(cfg["tenants"].values()) | {cfg["default_tenant"]}):
+        try:
+            with open(os.path.join(d, "journal_spool_%s.jsonl" % tenant),
+                      encoding="utf-8") as fh:
+                n = sum(1 for line in fh if line.strip())
+            if n:
+                parts.append("%s=%d" % (tenant, n))
+        except OSError:
+            pass
+    return ", ".join(parts)
+
+
 def _tray_manual(ctx):
     """Menu action on the STA action thread (its own Outlook object)."""
     if ctx.outlook is None:
@@ -914,6 +962,8 @@ def _tray(ctx, stop, main_hwnd):
                                     "SL ablegen (Outlook-Auswahl)")
                 win32gui.AppendMenu(menu, MF_STRING, ID_TRAY_STATUS,
                                     "Status anzeigen")
+                win32gui.AppendMenu(menu, MF_STRING, ID_TRAY_DRAIN,
+                                    "Spool jetzt abarbeiten")
                 win32gui.AppendMenu(menu, MF_SEPARATOR, 0, "")
                 win32gui.AppendMenu(menu, MF_STRING, ID_TRAY_QUIT,
                                     "Station beenden")
@@ -925,6 +975,8 @@ def _tray(ctx, stop, main_hwnd):
                     ACTION_Q.put(lambda: _tray_manual(ctx))
                 elif cmd == ID_TRAY_STATUS:
                     ACTION_Q.put(lambda: _tray_status(ctx))
+                elif cmd == ID_TRAY_DRAIN:
+                    ACTION_Q.put(lambda: _drain_task(ctx))
                 elif cmd == ID_TRAY_QUIT:
                     stop.set()
                     win32gui.PostMessage(main_hwnd, WM_CLOSE, 0, 0)
@@ -1024,6 +1076,7 @@ def main_listener():
     stop = threading.Event()
     threading.Thread(target=_trigger_watcher, args=(ctx, stop), daemon=True).start()
     threading.Thread(target=_action_thread_target, daemon=True).start()
+    threading.Thread(target=_drain_worker, args=(ctx, stop), daemon=True).start()
     _pump_thread(lambda: _tray(ctx, stop, hwnd))
     if cfg.get("auto_read", True):
         READ_SEEN |= _read_state_load()
