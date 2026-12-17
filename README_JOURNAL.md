@@ -62,6 +62,22 @@ stellt das offizielle SelectLine-Add-In in Outlook um. Dann laeuft der Drain
 automatisch innerhalb von 5 Minuten, oder sofort ueber Rechtsklick
 -> **Spool jetzt abarbeiten**.
 
+## Mandant wechseln (COM kann nur einen Mandanten gleichzeitig)
+
+Beweis nb03: zwei `AuftragCHSQL.exe` (je `M:ASERA` und `M:TK`) laufen parallel,
+jeder mit eigenem `SelectLine.ModuleService.exe` - und jede `Dispatch("XFakt.App")`
+meldet denselben Mandanten. `Login()`, `LogoutIntern()`, `SetLogonOk()`,
+`LoginIntern()` bewegen die Sitzung nicht. Der Startalias `M:` waehlt nur den
+Client, nicht die COM-Sitzung.
+
+Schalter: Rechtsklick Tray-Icon -> **"Sitzung auf ASERA wechseln"** (bzw. TK).
+Die Station startet den Ziel-Client auf deinem Desktop und öffnet die
+SelectLine-**Mandant-Auswahl** (`GetMandant(Mandant, Auswahl)`) - dort den
+Mandanten waehlen, danach dient die COM-Sitzung diesem Mandanten.
+
+Danach: Rechtsklick -> **"Spool jetzt abarbeiten"**. Die eingewarteten Mails
+des Mandanten werden jetzt geschrieben (Auto-Drain alle 5 Minuten).
+
 ## Autostart
 Der Installer legt eine Verknuepfung an:
 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\SelectLineJournal.lnk`
