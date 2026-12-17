@@ -414,44 +414,79 @@ def _login_credentials(cfg: dict, want: str, sec: dict):
 
 CLIENT_EXE = "AuftragCHSQL.exe"
 CLIENT_DIR = r"C:\Program Files (x86)\SelectLineSQL"
-NO_WINDOW = 0x08000000
+_NO_WINDOW = getattr(__import__("subprocess"), "CREATE_NO_WINDOW", 0)
 TAKEOVER_COOLDOWN = 120.0
 _takeover_fail: dict = {}
+
+
+def _log(text: str) -> None:
+    """Append to the add-in log. No console, no child process - Outlook owns
+    the desktop; a spawned shell would flash a terminal window."""
+    d = DEFAULT_CONFIG["msg_dir"]
+    try:
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "addin.log"), "a", encoding="utf-8") as fh:
+            fh.write("%s %s\n" % (dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"), text))
+    except OSError:
+        pass
 
 
 def _client_processes() -> list:
     """[(pid, tenant_alias)] for running SelectLine clients.
 
-    The alias comes from the launch argument 'M:<alias>'; a client started
-    without it shows its tenant in the window title, which we cannot read from
-    here, so such processes are reported with alias ''.
+    tasklist gives the processes; the tenant comes from the client window title
+    ('Auftrag Asera AG [ASERA]', 'Auftrag - Thermokon ... [TK]'), which is also
+    proof the login finished. Alias '' means 'running, no titled window yet'
+    (starting up) - such processes are never killed by a takeover.
     """
+    import ctypes
+    import ctypes.wintypes
     import re
     import subprocess
-    cmd = ("Get-CimInstance Win32_Process -Filter \"Name='AuftragCHSQL.exe'\" "
-           "| ForEach-Object { \"%d|%s\" -f $_.ProcessId, $_.CommandLine }")
     try:
-        out = subprocess.run(["powershell", "-NoProfile", "-Command", cmd],
-                             capture_output=True, text=True, timeout=25,
-                             creationflags=NO_WINDOW).stdout
+        res = subprocess.run(["tasklist", "/FI", "IMAGENAME eq %s" % CLIENT_EXE,
+                              "/FO", "CSV", "/NH"], capture_output=True, text=True,
+                             timeout=25, creationflags=_NO_WINDOW)
     except Exception as e:
         _log("client prozesse: %s" % str(e)[:120])
         return []
-    procs = []
-    for line in out.splitlines():
-        pid, _, cmdline = line.partition("|")
-        if not pid.strip().isdigit():
-            continue
-        m = re.search(r"M:(\w+)", cmdline or "")
-        procs.append((int(pid.strip()), (m.group(1).upper() if m else "")))
-    return procs
+    pids = []
+    for line in res.stdout.splitlines():
+        parts = line.split('","')
+        if len(parts) >= 2 and parts[0].strip('"') == CLIENT_EXE \
+                and parts[1].strip().isdigit():
+            pids.append(int(parts[1].strip()))
+    if not pids:
+        return []
+    tenants = {}
+    try:
+        user32 = ctypes.windll.user32
+        EnumWindows = user32.EnumWindows
+        EnumWindows.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        EnumWindows.restype = ctypes.c_bool
+        cb_type = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_int, ctypes.c_void_p)
+
+        def visit(hwnd, _ctx):
+            buf = ctypes.create_unicode_buffer(256)
+            user32.GetWindowTextW(hwnd, buf, 256)
+            m = re.search(r"\[([A-Za-z0-9_]+)\]\s*$", buf.value or "")
+            if m:
+                pid = ctypes.wintypes.DWORD()
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                tenants[pid.value] = m.group(1).upper()
+            return True
+
+        EnumWindows(cb_type(visit), 0)
+    except Exception as e:
+        _log("client fenstertitel: %s" % str(e)[:120])
+    return [(pid, tenants.get(pid, "")) for pid in pids]
 
 
 def _kill_client(pid: int) -> bool:
     import subprocess
     try:
         subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True,
-                       text=True, timeout=25, creationflags=NO_WINDOW)
+                       text=True, timeout=25, creationflags=_NO_WINDOW)
         return True
     except Exception as e:
         _log("client kill %d: %s" % (pid, str(e)[:120]))
@@ -476,6 +511,11 @@ def _launch_client(alias: str) -> bool:
         return False
 
 
+def _known_aliases(cfg: dict) -> set:
+    """Tenant codes the config knows - the only titles a takeover may act on."""
+    return {t.upper() for t in set(cfg["tenants"].values()) | {cfg["default_tenant"]}}
+
+
 def _make_tenant_active(want: str, cfg: dict):
     """Ensure the ONLY running client serves `want`, so COM activation binds to
     it. Returns the aliases of clients we closed (for restoration later).
@@ -486,8 +526,12 @@ def _make_tenant_active(want: str, cfg: dict):
     genuinely multi-tenant; the closed clients are restarted afterwards.
     """
     want = want.upper()
+    known = _known_aliases(cfg)
     procs = _client_processes()
-    others = [(pid, alias) for pid, alias in procs if alias and alias != want]
+    # Only clients we can positively identify as a configured tenant are
+    # closed; a client whose window is still untitled ('starting') is left alone.
+    others = [(pid, alias) for pid, alias in procs
+              if alias in known and alias != want]
     mine = [pid for pid, alias in procs if alias == want]
     closed = []
     for pid, alias in others:
