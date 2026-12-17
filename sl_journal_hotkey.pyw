@@ -824,6 +824,7 @@ NIM_ADD, NIM_MODIFY, NIM_DELETE = 0, 1, 2
 MF_STRING, MF_SEPARATOR = 0x0, 0x1
 TPM_RIGHTBUTTON = 0x2
 ID_TRAY_JOURNAL, ID_TRAY_STATUS, ID_TRAY_QUIT, ID_TRAY_DRAIN = 1, 2, 3, 4
+SWITCH_IDS = {}          # menu command id -> tenant alias
 
 
 def _tray_icon_path(kind: str) -> str:
@@ -914,6 +915,10 @@ def _drain_worker(ctx, stop):
             ACTION_Q.put(lambda: _drain_task(ctx))
 
 
+def _tenant_aliases(cfg) -> set:
+    return {t.upper() for t in set(cfg["tenants"].values()) | {cfg["default_tenant"]}}
+
+
 def _spool_pending(cfg) -> str:
     d = cfg.get("spool_dir") or cfg.get("msg_dir")
     parts = []
@@ -927,6 +932,34 @@ def _spool_pending(cfg) -> str:
         except OSError:
             pass
     return ", ".join(parts)
+
+
+def _msg(title, text, yes=False):
+    """Modal message on the station thread. Returns True for 'Ja/OK'. The
+    switch flow needs a real confirmation: it closes the other tenant's
+    client and ends the SelectLine session proxy."""
+    import win32con
+    import win32gui
+    flags = (win32con.MB_OKCANCEL if yes else win32con.MB_OK) | win32con.MB_TOPMOST
+    if yes:
+        flags |= win32con.MB_ICONWARNING
+    return win32gui.MessageBox(0, text[:2500], title, flags) == win32con.IDOK
+
+
+def _switch_task(ctx, want):
+    """Explicit, user-clicked session switch (closes the other tenant's client
+    + the ModuleService session proxy, starts the wanted client visibly)."""
+    cfg = ctx.mod._cfg()
+    if not _msg("SelectLine Sitzungswechsel",
+                "Mandant %s soll die COM-Sitzung uebernehmen.\n\n"
+                "Dafuer werden der Client des anderen Mandanten und der "
+                "SelectLine ModuleService (Sitzung-Proxy) beendet und der "
+                "Client %s gestartet.\n\nFortfahren?" % (want, want), yes=True):
+        _trace("switch %s abgebrochen" % want)
+        return
+    text = ctx.mod._switch_session(want, cfg)
+    _trace("switch %s: %s" % (want, text.replace("\n", " | ")[:400]))
+    _toast("SelectLine Sitzungswechsel %s" % want, text)
 
 
 def _tray_manual(ctx):
@@ -979,6 +1012,13 @@ def _tray(ctx, stop, main_hwnd):
                 win32gui.AppendMenu(menu, MF_STRING, ID_TRAY_DRAIN,
                                     "Spool jetzt abarbeiten")
                 win32gui.AppendMenu(menu, MF_SEPARATOR, 0, "")
+                SWITCH_IDS.clear()
+                for alias in sorted(_tenant_aliases(cfg)):
+                    cmd = 100 + len(SWITCH_IDS)
+                    SWITCH_IDS[cmd] = alias
+                    win32gui.AppendMenu(menu, MF_STRING, cmd,
+                                        "Sitzung auf %s wechseln" % alias)
+                win32gui.AppendMenu(menu, MF_SEPARATOR, 0, "")
                 win32gui.AppendMenu(menu, MF_STRING, ID_TRAY_QUIT,
                                     "Station beenden")
                 win32gui.SetForegroundWindow(hwnd)
@@ -991,6 +1031,9 @@ def _tray(ctx, stop, main_hwnd):
                     ACTION_Q.put(lambda: _tray_status(ctx))
                 elif cmd == ID_TRAY_DRAIN:
                     ACTION_Q.put(lambda: _drain_task(ctx))
+                elif cmd in SWITCH_IDS:
+                    want = SWITCH_IDS[cmd]
+                    ACTION_Q.put(lambda: _switch_task(ctx, want))
                 elif cmd == ID_TRAY_QUIT:
                     stop.set()
                     win32gui.PostMessage(main_hwnd, WM_CLOSE, 0, 0)

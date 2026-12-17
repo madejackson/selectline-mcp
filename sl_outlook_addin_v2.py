@@ -594,6 +594,87 @@ def drain_spools(cfg: dict, addin) -> list:
     return out
 
 
+MODULE_SERVICE = "SelectLine.ModuleService.exe"
+CLIENT_DIR = r"C:\Program Files (x86)\SelectLineSQL"
+_NO_WINDOW = getattr(__import__("subprocess"), "CREATE_NO_WINDOW", 0)
+
+
+def _known_aliases(cfg: dict) -> set:
+    """Tenant codes the config knows - the only clients a switch may close."""
+    return {t.upper() for t in set(cfg["tenants"].values()) | {cfg["default_tenant"]}}
+
+
+def _switch_session(want: str, cfg: dict) -> str:
+    """On-demand tenant switch: close the session owner and start the wanted
+    tenant's client on the interactive desktop.
+
+    Verified nb03 2026-12-17: XFakt.App is not in the Running Object Table,
+    every Dispatch inherits the user's session on dc01 (one Mandant), and
+    Login()/LoginIntern()/SetLogonOk() cannot move it. The session lives in
+    SelectLine.ModuleService, which outlives its client, so a switch must end
+    the proxy AND the foreign client, then launch the wanted tenant's client
+    visibly: log in there, restart Outlook (the official add-in re-registers
+    the session), and queued spool rows drain automatically.
+    """
+    want = want.upper()
+    t, _connect = _tenant_libs()
+    import subprocess
+    msgs = []
+    known = _known_aliases(cfg)
+    for pid, alias in _client_processes():
+        if alias in known and alias != want:
+            t.kill_pid(pid)
+            msgs.append("Client %s geschlossen (pid %d)" % (alias, pid))
+    try:
+        subprocess.run(["taskkill", "/IM", MODULE_SERVICE, "/F"], capture_output=True,
+                       text=True, timeout=20, creationflags=_NO_WINDOW)
+        msgs.append("ModuleService beendet (Sitzung-Proxy)")
+    except Exception as e:
+        msgs.append("ModuleService: %s" % str(e)[:80])
+    ok = _launch_visible(want)
+    msgs.append("Client %s %s" % (want, "gestartet" if ok else "start FEHLER"))
+    msgs.append(" dort einloggen, Outlook neu starten - Spool %s draint danach." % want)
+    return "\n".join(msgs)
+
+
+def _launch_visible(alias: str) -> bool:
+    """CreateProcessW with lpDesktop='winsta0\\Default' so the client gets the
+    interactive desktop (a detached spawn from a service session shows no UI -
+    that is why earlier M:ASERA launches looked like 'no client')."""
+    import ctypes
+    exe = os.path.join(CLIENT_DIR, CLIENT_EXE)
+    if not os.path.exists(exe):
+        _log("client exe fehlt: %s" % exe)
+        return False
+
+    class SI(ctypes.Structure):
+        _fields_ = [("cb", ctypes.c_ulong), ("lpReserved", ctypes.c_wchar_p),
+                    ("lpDesktop", ctypes.c_wchar_p), ("lpTitle", ctypes.c_wchar_p),
+                    ("dwX", ctypes.c_ulong), ("dwY", ctypes.c_ulong),
+                    ("dwXSize", ctypes.c_ulong), ("dwYSize", ctypes.c_ulong),
+                    ("dwXCountChars", ctypes.c_ulong), ("dwYCountChars", ctypes.c_ulong),
+                    ("dwFillAttribute", ctypes.c_ulong), ("dwFlags", ctypes.c_ulong),
+                    ("wShowWindow", ctypes.c_ushort), ("cbReserved2", ctypes.c_ushort),
+                    ("lpReserved2", ctypes.c_void_p), ("hStdInput", ctypes.c_void_p),
+                    ("hStdOutput", ctypes.c_void_p), ("hStdError", ctypes.c_void_p)]
+
+    class PI(ctypes.Structure):
+        _fields_ = [("hProcess", ctypes.c_void_p), ("hThread", ctypes.c_void_p),
+                    ("dwProcessId", ctypes.c_ulong), ("dwThreadId", ctypes.c_ulong)]
+
+    si = SI()
+    si.cb = ctypes.sizeof(SI)
+    si.lpDesktop = "winsta0\\Default"
+    si.dwFlags = 0x1
+    si.wShowWindow = 1
+    pi = PI()
+    ok = ctypes.windll.kernel32.CreateProcessW(
+        None, '"%s" M:%s' % (exe, alias), None, None, False, 0, None, CLIENT_DIR,
+        ctypes.byref(si), ctypes.byref(pi))
+    _log("client sichtbar gestartet: M:%s ok=%s pid=%s" % (alias, bool(ok), pi.dwProcessId))
+    return bool(ok)
+
+
 def _status_lines(cfg: dict) -> str:
     lines = []
     for want in sorted(set(cfg["tenants"].values()) | {cfg["default_tenant"]}):
