@@ -35,6 +35,33 @@ Mandant kommt aus der Mailbox der Mail, geschrieben wird nur ueber COM
 (`XFakt.App`), SQL bleibt SELECT-only.
  Fuer einen Button im Outlook-Band: IT-Ticket, signiertes freigegebenes Add-In.
 
+## Multi-Tenant: Sitzung, Mandant, Warteschlange
+SelectLine hat pro Outlook-Sitzung genau EINE COM-Sitzung (`XFakt.App`), und
+die dient genau einen Mandanten. Registriert wird sie vom offiziellen
+SelectLine-Add-In zusammen mit dem Client, in dem eingeloggt ist.
+Verifiziert auf nb03 (2026-12-17): das ASERA-Fenster in den Vordergrund
+bringen und die TK-Clients schliessen aendert `Mandant()` nicht (bleibt TK).
+Clients starten/schliessen verschiebt die Sitzung also NICHT - die Station
+macht das deshalb nie.
+
+Das tut die Station:
+- Mail aus `*thermokon.ch` -> Mandant TK, Mail aus `*asera.ch` -> Mandant ASERA
+  (Massstab ist die Mailbox der Mail, der Absender ist egal).
+- Dient die aktuelle Sitzung dem Zielmandanten: sofort journalisiert.
+- Dient sie einem anderen Mandanten: die Zeile kommt nach
+  `journal_spool_<T>.jsonl` - inklusive Grund (`session_serves`) - und wird vom
+  Drain (alle 5 Minuten) geschrieben, sobald die Sitzung diesen Mandanten
+  dient. Ledger- und SELECT-Pruefung machen das idempotent, kein Duplikat.
+- Systemabsender (`/O=EXCHANGELABS/...`, `notifications@stripe.com`,
+  `no.reply@resi.cc`) werden nicht vorgemerkt; bereits im Spool liegende
+  werden beim Drain verworfen.
+- Tray-Status und Tooltip zeigen die Spool-Tiefen und `Sitzung dient: <Mandant>`.
+
+Den ASERA-Spool arbeitet die Station ab, sobald die Sitzung ASERA dient - das
+stellt das offizielle SelectLine-Add-In in Outlook um. Dann laeuft der Drain
+automatisch innerhalb von 5 Minuten, oder sofort ueber Rechtsklick
+-> **Spool jetzt abarbeiten**.
+
 ## Autostart
 Der Installer legt eine Verknuepfung an:
 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\SelectLineJournal.lnk`
@@ -110,7 +137,7 @@ Ziel-Mandant starten, Python 3.12 (64-bit) mit pywin32.
 py -3.12 -m pip install pywin32
 
 # 2. Installer holen (SHA pinnt die Dateien - Reproducible)
-$sha = '05c859fefda9d3a9a99137033a7596e0b11a983b'
+$sha = '4522e3ed89c296d8cd54a40d27e7e9b0ca9e9688'
 Invoke-WebRequest -UseBasicParsing `
   "https://raw.githubusercontent.com/madejackson/selectline-mcp/$sha/install_journal.py" `
   -OutFile "$env:LOCALAPPDATA\install_journal.py"
