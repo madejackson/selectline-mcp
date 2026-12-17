@@ -482,7 +482,7 @@ def _make_tenant_active(want: str, cfg: dict):
         time.sleep(1.0)
     if not any((c.get("mandant_arg") or "").upper() == want for c in procs):
         try:
-            t.launch(cfg, want)
+            t.launch(t.load(), want)
         except Exception as e:
             _log("client start %s: %s" % (want, str(e)[:140]))
     return closed
@@ -492,21 +492,22 @@ def _restore_clients(aliases: list) -> None:
     """Restart clients a takeover closed, so the user keeps their sessions."""
     try:
         t, _ = _tenant_libs()
-        cfg = _cfg()
-    except Exception:
+        tcfg = t.load()
+    except Exception as e:
+        _log("client restore lib: %s" % str(e)[:140])
         return
     running = {a for _pid, a in _client_processes()}
     for alias in sorted(set(a for a in aliases if a)):
         if alias in running:
             continue
         try:
-            t.launch(cfg, alias)
+            t.launch(tcfg, alias)
             _log("client wieder gestartet: %s" % alias)
         except Exception as e:
             _log("client restore %s: %s" % (alias, str(e)[:140]))
 
 
-def _attach(want: str, cfg: dict):
+def _attach(want: str, cfg: dict, takeover: bool = False):
     """Bind the COM session serving `want` (launches its client if absent).
 
     sl_com_mcp._connect raises TenantNotActive when a foreign tenant owns the
@@ -515,7 +516,7 @@ def _attach(want: str, cfg: dict):
     """
     _t, connect = _tenant_libs()
     try:
-        app = connect(want, timeout=int(cfg["ready_timeout_s"]), take_over=False)
+        app = connect(want, timeout=int(cfg["ready_timeout_s"]), take_over=takeover)
         return app, None
     except Exception as e:
         text = str(e)
@@ -561,7 +562,9 @@ def _instance_for(want: str, cfg: dict, takeover: bool = False):
         closed = _make_tenant_active(want, cfg)
         deadline = time.time() + cfg["ready_timeout_s"] + 10
         while time.time() < deadline:
-            app, err = _attach(want, cfg)
+            # take_over=True: Pool.ensure closes the foreign clients, drops the
+            # cached apps and re-binds - the session follows the surviving client.
+            app, err = _attach(want, cfg, takeover=True)
             if app is not None:
                 break
             time.sleep(2.0)
