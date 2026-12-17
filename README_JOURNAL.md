@@ -62,21 +62,28 @@ stellt das offizielle SelectLine-Add-In in Outlook um. Dann laeuft der Drain
 automatisch innerhalb von 5 Minuten, oder sofort ueber Rechtsklick
 -> **Spool jetzt abarbeiten**.
 
-## Mandant wechseln (COM kann nur einen Mandanten gleichzeitig)
+## Mandant wechseln (COM dient einen Mandanten zur Zeit)
 
 Beweis nb03: zwei `AuftragCHSQL.exe` (je `M:ASERA` und `M:TK`) laufen parallel,
 jeder mit eigenem `SelectLine.ModuleService.exe` - und jede `Dispatch("XFakt.App")`
 meldet denselben Mandanten. `Login()`, `LogoutIntern()`, `SetLogonOk()`,
-`LoginIntern()` bewegen die Sitzung nicht. Der Startalias `M:` waehlt nur den
-Client, nicht die COM-Sitzung.
+`LoginIntern()` und der Startalias `M:` bewegen die Sitzung **nicht**.
 
-Schalter: Rechtsklick Tray-Icon -> **"Sitzung auf ASERA wechseln"** (bzw. TK).
-Die Station startet den Ziel-Client auf deinem Desktop und öffnet die
-SelectLine-**Mandant-Auswahl** (`GetMandant(Mandant, Auswahl)`) - dort den
-Mandanten waehlen, danach dient die COM-Sitzung diesem Mandanten.
+Der Schalter ist `GetMandant(Mandant, Auswahl)` - derselbe Weg, den das
+offizielle SelectLine-Add-In benutzt (Log: `VerbindeMandant: TK`). Nachgewiesen:
+`GetMandant("ASERA", 1)` wechselte die Sitzung von TK nach ASERA **ohne
+Benutzereingabe** (`start mandant='ASERA' benutzer='mr' ready=True`).
 
-Danach: Rechtsklick -> **"Spool jetzt abarbeiten"**. Die eingewarteten Mails
-des Mandanten werden jetzt geschrieben (Auto-Drain alle 5 Minuten).
+Implementiert in `drain_spools()`: hat ein Mandant Warteschlangen-Einträge,
+wechselt die Station die Sitzung automatisch (`auto_switch: true`, Timeout
+`switch_timeout_s: 90`). `GetMandant` ist modal, laeuft daher auf einem eigenen
+STA-Thread, waehrend die Station `Mandant()` pollt. Rechtsklick Tray-Icon ->
+**"Sitzung auf ASERA wechseln"** (bzw. TK) macht dasselbe per Hand und drainiert
+danach sofort.
+
+Konsequenz: ASERA und TK koennen nicht gleichzeitig journalen. Die Station
+barbeitet die Warteschlangen nacheinander ab (alle 5 Minuten), pro Mandant mit
+eigenem Wechsel.
 
 ## Autostart
 Der Installer legt eine Verknuepfung an:
