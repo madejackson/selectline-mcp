@@ -937,8 +937,22 @@ def _tray_manual(ctx):
     _toast("SelectLine Kontaktjournal", _report(done, skipped))
 
 
+def _session_status(mod):
+    """Which Mandant the COM session serves right now (one attach, no spawn
+    while any client runs). Explains a non-empty spool: rows for a tenant the
+    session does not serve stay queued."""
+    try:
+        _t, connect = mod._tenant_libs()
+        app = connect("", timeout=10, take_over=False)
+        return "Sitzung dient: %s (Benutzer %s)" % (mod._safe(app, "Mandant"),
+                                                    mod._safe(app, "Benutzer"))
+    except Exception as e:
+        return "Sitzung: nicht erreichbar (%s)" % str(e)[:90]
+
+
 def _tray_status(ctx):
-    _toast("SelectLine Kontaktjournal", _local_status(ctx.mod._cfg()))
+    _toast("SelectLine Kontaktjournal",
+           _local_status(ctx.mod._cfg()) + "\n" + _session_status(ctx.mod))
 
 
 def _tray(ctx, stop, main_hwnd):

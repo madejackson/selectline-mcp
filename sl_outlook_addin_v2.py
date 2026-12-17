@@ -530,6 +530,36 @@ def _tenant_cfg() -> dict:
         return {}
 
 
+def _spool_drop_noise(cfg: dict, tenant: str) -> int:
+    """Drop queued rows whose sender is a system address (Exchange DN, Stripe,
+    newsletters). They are not CRM contacts, so keeping them would make the
+    queue grow forever. Returns the number of dropped rows."""
+    path = _spool_path(cfg, tenant)
+    if not os.path.exists(path):
+        return 0
+    rows, keep = [], []
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                pass
+    for row in rows:
+        if _is_noise(str(row.get("email") or "")):
+            continue
+        keep.append(row)
+    dropped = len(rows) - len(keep)
+    if dropped:
+        with open(path, "w", encoding="utf-8") as fh:
+            for row in keep:
+                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        _log("spool %s: %d Systemabsender verworfen" % (tenant, dropped))
+    return dropped
+
+
 def drain_spools(cfg: dict, addin) -> list:
     """Journal queued rows for every tenant whose session is reachable.
 
@@ -547,6 +577,13 @@ def drain_spools(cfg: dict, addin) -> list:
             n = sum(1 for line in fh if line.strip())
         if not n:
             continue
+        dropped = _spool_drop_noise(cfg, want)
+        if dropped:
+            out.append("Spool %s: %d Systemabsender verworfen" % (want, dropped))
+            with open(path, encoding="utf-8") as fh:
+                n = sum(1 for line in fh if line.strip())
+            if not n:
+                continue
         app, err, serving = _instance_for(want, cfg)
         if app is None:
             out.append("Spool %s: %d Zeilen warten (Sitzung dient %s)"
