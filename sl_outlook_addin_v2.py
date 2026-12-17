@@ -575,6 +575,33 @@ def _instance_for(want: str, cfg: dict, takeover: bool = False):
     return None, err, []
 
 
+def drain_spools(cfg: dict, addin) -> list:
+    """Journal queued rows for every tenant that has them.
+
+    Each tenant's spool is worked while that tenant owns the COM session
+    (takeover), then the other tenants' clients are restarted. Ledger/SELECT
+    dedup keeps this idempotent, so a failed run leaves the rows queued.
+    """
+    out = []
+    for want in sorted(set(cfg["tenants"].values()) | {cfg["default_tenant"]}):
+        path = _spool_path(cfg, want)
+        if not os.path.exists(path):
+            continue
+        with open(path, encoding="utf-8") as fh:
+            n = sum(1 for line in fh if line.strip())
+        if not n:
+            continue
+        app, err, closed = _instance_for(want, cfg, takeover=True)
+        if app is None:
+            out.append("Spool %s: %s (%d Zeilen)" % (want, err, n))
+            _restore_clients(closed)
+            continue
+        flushed = _spool_flush(cfg, want, app, addin)
+        out.append("Spool %s: %d abgelegt" % (want, len(flushed)))
+        _restore_clients(closed)
+    return out
+
+
 def _status_lines(cfg: dict) -> str:
     lines = []
     for want in sorted(set(cfg["tenants"].values()) | {cfg["default_tenant"]}):
