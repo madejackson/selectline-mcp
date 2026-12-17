@@ -35,6 +35,27 @@ Mandant kommt aus der Mailbox der Mail, geschrieben wird nur ueber COM
 (`XFakt.App`), SQL bleibt SELECT-only.
  Fuer einen Button im Outlook-Band: IT-Ticket, signiertes freigegebenes Add-In.
 
+## Autostart
+Der Installer legt eine Verknuepfung an:
+`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\SelectLineJournal.lnk`
+-> `pythonw.exe "<bin>\sl_journal_hotkey.pyw"`, Arbeitsverzeichnis = bin-Ordner
+(dort liegt `secrets.env`). Nach einem Neustart ist das Tray-Icon damit wieder
+da; die Station startet vor Outlook und wartet, bis Outlook laeuft (sie
+attacht nur per `GetActiveObject` und startet selbst kein Outlook).
+Von Hand anlegen:
+
+```powershell
+$lnk = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup\SelectLineJournal.lnk'
+$sh  = New-Object -ComObject WScript.Shell
+$sc  = $sh.CreateShortcut($lnk)
+$sc.TargetPath      = "$env:LOCALAPPDATA\Programs\Python\Python312\pythonw.exe"
+$sc.Arguments       = '"C:\Code\Selectline\sl_journal_hotkey.pyw"'
+$sc.WorkingDirectory = 'C:\Code\Selectline'
+$sc.Save()
+```
+
+Kein Registry-Eintrag, kein Dienst, kein Office-/COM-Add-In.
+
 `sl_addin_tenant.json` steuert beides:
 
 ```json
@@ -89,7 +110,7 @@ Ziel-Mandant starten, Python 3.12 (64-bit) mit pywin32.
 py -3.12 -m pip install pywin32
 
 # 2. Installer holen (SHA pinnt die Dateien - Reproducible)
-$sha = '933fe396f53c0768b8170dcfb62160273dc47898'
+$sha = '05c859fefda9d3a9a99137033a7596e0b11a983b'
 Invoke-WebRequest -UseBasicParsing `
   "https://raw.githubusercontent.com/madejackson/selectline-mcp/$sha/install_journal.py" `
   -OutFile "$env:LOCALAPPDATA\install_journal.py"

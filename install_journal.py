@@ -54,6 +54,7 @@ def startup_shortcut() -> str:
     sc = sh.CreateShortCut(lnk)
     sc.TargetPath = pyw
     sc.Arguments = '"%s"' % os.path.join(DEST, "sl_journal_hotkey.pyw")
+    sc.Description = "SelectLine Kontaktjournal (Tray-Icon, Auto-Journal)"
     sc.WorkingDirectory = DEST
     sc.save()
     return lnk
