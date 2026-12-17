@@ -346,7 +346,7 @@ def _spool_flush(cfg: dict, tenant: str, app, addin) -> list:
         return []
     out, survivors = [], []
     for row in rows:
-        ok, line = addin._journal_payload(row, cfg, app)
+        ok, line = _journal_payload(row, cfg, app)
         (out if ok else survivors).append(line)
     try:
         with open(path, "w", encoding="utf-8") as fh:
