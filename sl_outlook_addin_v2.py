@@ -334,7 +334,7 @@ def _dead_letter(cfg: dict, row: dict, why: str) -> None:
     path = os.path.join(cfg["spool_dir"], "journal_dead.jsonl")
     entry = dict(row)
     entry["why"] = str(why)[:200]
-    entry["ts"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    entry["ts"] = dt.datetime.now(dt.timezone.utc).isoformat()
     try:
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
