@@ -350,15 +350,30 @@ def _spool_flush(cfg: dict, tenant: str, app, addin) -> list:
     path = _spool_path(cfg, tenant)
     if not os.path.exists(path):
         return []
-    rows, kept = [], []
+    rows = []
+    junk = 0
     with open(path, encoding="utf-8") as fh:
         for line in fh:
             line = line.strip()
-            if line:
-                try:
-                    rows.append(json.loads(line))
-                except ValueError:
-                    pass
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                junk += 1
+                continue
+            if isinstance(row, dict):
+                rows.append(row)
+            else:
+                junk += 1
+    if junk:
+        # Legacy lines from the old bug (the human message written back).
+        # Drop them from the file, else the tray counter stays amber forever.
+        _dead_letter(cfg, {"tenant": tenant}, "%d unlesbare Zeilen" % junk)
+        _log("spool %s: %d unlesbare Zeilen verworfen" % (tenant, junk))
+        with open(path, "w", encoding="utf-8") as fh:
+            for row in rows:
+                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
     if not rows:
         return []
     out, survivors = [], []
