@@ -343,16 +343,17 @@ def _dead_letter(cfg: dict, row: dict, why: str) -> None:
         pass
 
 
-def _spool_flush(cfg: dict, tenant: str, app, addin) -> list:
-    """Write queued rows for the tenant that is now active. Ledger-checked, so
-    a row already journaled is dropped, never duplicated. Rows whose sender has
-    no CRM address go to journal_dead.jsonl - they are unresolvable, retrying
-    them keeps the queue and the tray warning alive."""
+def _spool_purge_junk(cfg: dict, tenant: str) -> int:
+    """Rewrite a spool keeping only parseable rows; dead-letter the rest.
+
+    The old bug wrote human messages back into the spool, so the file held
+    lines like '"AW: x: keine CRM-Adresse fur y"' that can never be journaled
+    and kept the tray counter amber forever. Runs in drain_spools, i.e. even
+    when the session serves another tenant and no flush happens."""
     path = _spool_path(cfg, tenant)
     if not os.path.exists(path):
-        return []
-    rows = []
-    junk = 0
+        return 0
+    keep, junk = [], 0
     with open(path, encoding="utf-8") as fh:
         for line in fh:
             line = line.strip()
@@ -364,17 +365,38 @@ def _spool_flush(cfg: dict, tenant: str, app, addin) -> list:
                 junk += 1
                 continue
             if isinstance(row, dict):
-                rows.append(row)
+                keep.append(row)
             else:
                 junk += 1
     if junk:
-        # Legacy lines from the old bug (the human message written back).
-        # Drop them from the file, else the tray counter stays amber forever.
         _dead_letter(cfg, {"tenant": tenant}, "%d unlesbare Zeilen" % junk)
         _log("spool %s: %d unlesbare Zeilen verworfen" % (tenant, junk))
         with open(path, "w", encoding="utf-8") as fh:
-            for row in rows:
+            for row in keep:
                 fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    return junk
+
+
+def _spool_flush(cfg: dict, tenant: str, app, addin) -> list:
+    """Write queued rows for the tenant that is now active. Ledger-checked, so
+    a row already journaled is dropped, never duplicated. Rows whose sender has
+    no CRM address go to journal_dead.jsonl - they are unresolvable, retrying
+    them keeps the queue and the tray warning alive."""
+    path = _spool_path(cfg, tenant)
+    if not os.path.exists(path):
+        return []
+    rows = []
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict):
+                rows.append(row)
     if not rows:
         return []
     out, survivors = [], []
@@ -681,6 +703,13 @@ def drain_spools(cfg: dict, addin) -> list:
             n = sum(1 for line in fh if line.strip())
         if not n:
             continue
+        junk = _spool_purge_junk(cfg, want)
+        if junk:
+            out.append("Spool %s: %d unlesbare Zeilen verworfen" % (want, junk))
+            with open(path, encoding="utf-8") as fh:
+                n = sum(1 for line in fh if line.strip())
+            if not n:
+                continue
         dropped = _spool_drop_noise(cfg, want)
         if dropped:
             out.append("Spool %s: %d Systemabsender verworfen" % (want, dropped))
@@ -709,17 +738,29 @@ _NO_WINDOW = getattr(__import__("subprocess"), "CREATE_NO_WINDOW", 0)
 SWITCH_TIMEOUT_SECONDS = 90
 
 
-def _session_mandant() -> str:
-    """Mandant the COM session serves right now, from a fresh proxy.
+_SESSION_APP = None
 
-    A new Dispatch per call keeps polling independent of the apartment that
-    created the long-lived instance, so the poll loop never depends on the
-    thread that is blocked inside GetMandant."""
-    try:
-        import win32com.client as wc
-        return str(wc.Dispatch("XFakt.App").Mandant() or "").strip().upper()
-    except Exception:
-        return ""
+
+def _session_mandant() -> str:
+    """Mandant the COM session serves right now.
+
+    NEVER Dispatch("XFakt.App") here: its CLSID is registered as a LocalServer
+    (the client exe), so a fresh Dispatch launches a client process - polling it
+    per second spawned a pile of SelectLine clients. This reuses the one
+    connection the tenant lib established."""
+    global _SESSION_APP
+    for app in INSTANCES.values():
+        m = str(_safe(app, "Mandant") or "").strip().upper()
+        if m:
+            return m
+    if _SESSION_APP is None:
+        try:
+            _t, connect = _tenant_libs()
+            _SESSION_APP = connect("", timeout=20, take_over=False)
+        except Exception as e:
+            _log("session-app: %s" % str(e)[:140])
+            return ""
+    return str(_safe(_SESSION_APP, "Mandant") or "").strip().upper()
 
 
 def _get_mandant_blocking(want: str, cfg: dict) -> None:
