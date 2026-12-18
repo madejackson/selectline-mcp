@@ -327,9 +327,26 @@ def _spool_append(cfg: dict, tenant: str, row: dict) -> str:
     return path
 
 
+def _dead_letter(cfg: dict, row: dict, why: str) -> None:
+    """Move a row that can never be journaled (no CRM address for the sender)
+    out of the spool. Keeping it would keep the tray icon orange forever and
+    the queue would grow on every drain."""
+    path = os.path.join(cfg["spool_dir"], "journal_dead.jsonl")
+    entry = dict(row)
+    entry["why"] = str(why)[:200]
+    entry["ts"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    try:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
 def _spool_flush(cfg: dict, tenant: str, app, addin) -> list:
     """Write queued rows for the tenant that is now active. Ledger-checked, so
-    a row already journaled is dropped, never duplicated."""
+    a row already journaled is dropped, never duplicated. Rows whose sender has
+    no CRM address go to journal_dead.jsonl - they are unresolvable, retrying
+    them keeps the queue and the tray warning alive."""
     path = _spool_path(cfg, tenant)
     if not os.path.exists(path):
         return []
@@ -349,6 +366,9 @@ def _spool_flush(cfg: dict, tenant: str, app, addin) -> list:
         ok, line = _journal_payload(row, cfg, app)
         if ok:
             out.append(line)
+        elif "keine CRM-Adresse" in line:
+            _dead_letter(cfg, row, line)
+            out.append("%s: unverlaufbar, nach journal_dead.jsonl" % line[:80])
         else:
             survivors.append(row)
     try:
