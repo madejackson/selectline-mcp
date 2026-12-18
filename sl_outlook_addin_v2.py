@@ -746,8 +746,10 @@ def _session_mandant() -> str:
 
     NEVER Dispatch("XFakt.App") here: its CLSID is registered as a LocalServer
     (the client exe), so a fresh Dispatch launches a client process - polling it
-    per second spawned a pile of SelectLine clients. This reuses the one
-    connection the tenant lib established."""
+    per second spawned a pile of SelectLine clients (the 'loading window' the
+    user reported). This reuses the one connection the tenant lib established,
+    and Pool.attach() refuses Dispatch while NO client process runs, so a poll
+    can never spawn a window."""
     global _SESSION_APP
     for app in INSTANCES.values():
         m = str(_safe(app, "Mandant") or "").strip().upper()
@@ -784,14 +786,22 @@ def _kill(pid: int) -> None:
         _log("taskkill %s: %s" % (pid, str(e)[:120]))
 
 
-def _switch_session(want: str, cfg: dict) -> tuple:
-    """Give one Mandant the COM session, without asking the user anything.
+_LAST_SWITCH = {}          # alias -> unix ts, cooldown against switch spam
+SWITCH_COOLDOWN_S = 600    # a tenant that cannot be served is not retried per drain
 
-    The session lives in SelectLine.ModuleService.exe, the proxy every client
-    spawns. Verified nb03: closing the other tenant's client, restarting the
-    proxy and starting only the wanted client (`M:<alias>`, interactive desktop,
-    Windows login auto) is what moves Mandant() - GetMandant() alone blocks
-    modally and Login()/LogoutIntern()/SetLogonOk() do nothing.
+
+def _switch_session(want: str, cfg: dict) -> tuple:
+    """Move the COM session to one Mandant WITHOUT touching the user's windows.
+
+    Rules (user, 2026-12-18): running SelectLine windows are DETECTED and the
+    COM session is bound to them; a client is launched ONLY when no window for
+    that tenant exists; NOTHING is ever killed. The silent lever proven on nb03
+    is `GetMandant(want, 1)` - it moves the session by itself (measured:
+    'Start/Stop VerbindeMandant' per tenant, modal per call, no dialog).
+
+    The old takeover killed foreign clients and the ModuleService proxy: that
+    closed the user's ERP windows and spawned fresh login/loading windows, and
+    the session still did not move. Removed.
 
     Returns (served, message). Runs on the station's STA action thread.
     """
@@ -799,34 +809,60 @@ def _switch_session(want: str, cfg: dict) -> tuple:
     now = _session_mandant()
     if now == want:
         return want, "%s ist bereits aktiv" % want
+    last = _LAST_SWITCH.get(want, 0.0)
+    if time.time() - last < SWITCH_COOLDOWN_S:
+        return (now or ""), ("Wechsel nach %s in Pause (letzter Versuch %ds her; "
+                             "Sitzung dient %s)"
+                             % (want, int(time.time() - last), now or "?"))
+    _LAST_SWITCH[want] = time.time()
     global _SESSION_APP
     _SESSION_APP = None
     msgs = []
-    allowed = _known_aliases(cfg)
-    for pid, alias in _client_processes():
-        if alias and alias != want and alias in allowed:
-            _kill(pid)
-            msgs.append("Client %s geschlossen (pid %s)" % (alias, pid))
-    ms = _tasklist_pids(MODULE_SERVICE)
-    for pid in ms:
-        _kill(pid)
-    if ms:
-        msgs.append("Sitzungs-Proxy neu gestartet (%d beendet)" % len(ms))
+
+    # 1) A window for the tenant already runs: bind COM to it, no launching.
+    app, err, serving = _instance_for(want, cfg)
+    if app is not None:
+        _SESSION_APP = app
+        msgs.append("%s: Fenster verbunden (Benutzer %s)"
+                    % (want, _safe(app, "Benutzer")))
+        return want, " | ".join(msgs)
+
+    # 2) No window for the tenant: start one (own window, user's untouched).
     if not any(a == want for _p, a in _client_processes()):
         if _launch_visible(want):
-            msgs.append("Client %s gestartet" % want)
-        else:
-            msgs.append("Client %s nicht gestartet" % want)
+            msgs.append("Client %s gestartet (kein Fenster vorhanden)" % want)
+            deadline = time.time() + float(cfg.get("switch_timeout_s",
+                                                   SWITCH_TIMEOUT_SECONDS))
+            while time.time() < deadline:
+                app, err, serving = _instance_for(want, cfg)
+                if app is not None:
+                    _SESSION_APP = app
+                    msgs.append("Sitzung dient jetzt %s" % want)
+                    return want, " | ".join(msgs)
+                time.sleep(2.0)
+            msgs.append("Client %s gestartet, nicht verbunden (%s)"
+                        % (want, (err or "?")[:120]))
+            return (_session_mandant() or ""), " | ".join(msgs)
+        msgs.append("Client %s nicht gestartet (Cooldown oder Fenster ohne Mandant)"
+                    % want)
+
+    # 3) A window exists but the session serves another tenant: move it
+    #    silently with GetMandant. It is modal, so run it on its own STA thread.
+    try:
+        _get_mandant_blocking(want, cfg)
+        msgs.append("GetMandant(%s) ausgefuehrt" % want)
+    except Exception as e:
+        msgs.append("GetMandant %s fehlgeschlagen: %s" % (want, str(e)[:140]))
     deadline = time.time() + float(cfg.get("switch_timeout_s", SWITCH_TIMEOUT_SECONDS))
     while time.time() < deadline:
         served = _session_mandant()
         if served == want:
             msgs.append("Sitzung dient jetzt %s" % want)
             return want, " | ".join(msgs)
-        time.sleep(2.0)
+        time.sleep(3.0)
     msgs.append("Wechsel nach %s nicht bestaetigt (Sitzung dient %s)"
                 % (want, _session_mandant() or "?"))
-    return _session_mandant(), " | ".join(msgs)
+    return (_session_mandant() or ""), " | ".join(msgs)
 
 
 def _known_aliases(cfg: dict) -> set:

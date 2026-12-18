@@ -182,7 +182,11 @@ def test_ensure_launch_starts_missing_client():
         T.subprocess.Popen, T.wait_for_client, T.running_clients = saved_p, saved_w, saved_r
 
 
-def test_ensure_requires_confirm_to_close_foreign_clients():
+def test_ensure_never_closes_foreign_clients():
+    """2026-12-18 user rule: a switch must NOT close the user's ERP windows.
+    ensure() launches a client when the tenant has none, binds a window that
+    exists, and raises TenantNotActive when the session serves another tenant -
+    killing foreign clients (the old confirm=true takeover) is gone."""
     pool = T.Pool(CFG, {}, connect_timeout=1)
 
     class AppTK:
@@ -193,36 +197,55 @@ def test_ensure_requires_confirm_to_close_foreign_clients():
         def LoginReady(self):
             return True
 
-    class AppASERA(AppTK):
-        def Mandant(self):
-            return "ASERA"
-
     saved = T.running_clients, T.subprocess.Popen, T.wait_for_client, T.kill_pid
     state = {"procs": [{"pid": 7, "mandant_arg": "TK", "title_mandant": "TK",
-                        "mandant": "TK", "cmd": "x"},
-                       {"pid": 9, "mandant_arg": "ASERA", "title_mandant": "ASERA",
-                        "mandant": "ASERA", "cmd": "x M:ASERA"}]}
+                        "mandant": "TK", "cmd": "x"}]}
     T.running_clients = lambda *a, **k: list(state["procs"])
     T.subprocess.Popen = lambda *a, **k: None
     T.wait_for_client = lambda alias, timeout=40: {"pid": 9, "mandant_arg": alias}
-    pool._dispatch = lambda: (AppASERA() if any(
-        p["mandant_arg"] == "ASERA" for p in state["procs"]) else AppTK())
+    pool._dispatch = lambda: AppTK()
+    T.client_pids = lambda *a, **k: [p["pid"] for p in state["procs"]]
+    killed = []
+    T.kill_pid = lambda pid: killed.append(pid)
     try:
         try:
             pool.ensure("ASERA")
             raise AssertionError("expected TenantNotActive")
         except T.TenantNotActive as e:
-            assert "confirm=true" in str(e) and e.active == "TK"
-        killed = []
-        def fake_kill(pid):
-            killed.append(pid)
-            state["procs"] = [p for p in state["procs"] if p["pid"] != pid]
-            return True
-        T.kill_pid = fake_kill
-        app = pool.ensure("ASERA", confirm=True)
-        assert app is not None and killed == [7] and pool.active() == "ASERA"
+            assert "Nothing was closed" in str(e) and e.active == "TK"
+        # confirm=true no longer kills anything (clear the connect cooldown
+        # first - the station's own switch cooldown is what stops spam)
+        pool.failure.clear()
+        try:
+            pool.ensure("ASERA", confirm=True)
+            raise AssertionError("expected TenantNotActive")
+        except T.TenantNotActive as e:
+            assert "Nothing was closed" in str(e)
+        assert killed == [], "ensure() must never taskkill a client"
     finally:
-        T.running_clients, T.subprocess.Popen, T.wait_for_client, T.kill_pid = saved
+        (T.running_clients, T.subprocess.Popen, T.wait_for_client,
+         T.kill_pid) = saved
+
+
+def test_attach_refuses_to_spawn_a_client():
+    """Dispatch('XFakt.App') is LocalServer32: with no client running it LAUNCHES
+    one, i.e. a visible login window. Polling paths did exactly that on nb03
+    (pile of client windows). attach() refuses; only launch() spawns."""
+    pool = T.Pool(CFG, {}, connect_timeout=1)
+    saved = T.running_clients, T.client_pids
+    T.running_clients = lambda *a, **k: []
+    T.client_pids = lambda *a, **k: []
+    spawned = []
+    pool._dispatch = lambda: spawned.append("dispatched")
+    try:
+        try:
+            pool.attach()
+            raise AssertionError("expected RuntimeError")
+        except RuntimeError as e:
+            assert "NOT started here" in str(e)
+        assert spawned == [], "attach() must not Dispatch when no client runs"
+    finally:
+        T.running_clients, T.client_pids = saved
 
 
 def test_stale_session_detected_and_not_cooled_down():

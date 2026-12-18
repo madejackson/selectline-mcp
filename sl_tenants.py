@@ -389,6 +389,26 @@ class Pool:
 
         return wc.Dispatch("XFakt.App")
 
+    def _no_client(self) -> bool:
+        """True when NO client process runs.
+
+        XFakt.App is registered as LocalServer32 (the client exe), so a
+        Dispatch with no client running LAUNCHES one - a visible login window
+        that blocks modally. Polling paths (active(), _session_mandant()) hit
+        this every cycle and piled up client windows on nb03 (user report
+        2026-12-18). Spawning is only ever allowed through launch()/
+        ensure_launch(), an explicit call with an alias.
+        """
+        try:
+            if running_clients():
+                return False
+        except Exception:
+            pass
+        try:
+            return not client_pids()
+        except Exception:
+            return False
+
     def _wait_ready(self, app) -> bool:
         deadline = time.time() + self.timeout
         while time.time() < deadline:
@@ -414,6 +434,12 @@ class Pool:
         Mandant() is called unprotected: it proxies to dc01 with the COM
         SessionId, so its 401 is the live proof that the session is dead.
         """
+        if self._no_client():
+            raise RuntimeError(
+                "no SelectLine client is running - the COM session cannot be "
+                "attached. A client is NOT started here (Dispatch would open a "
+                "login window): call sl_start_client/sl_ensure_mandant with the "
+                "tenant alias to start one explicitly.")
         app = self._dispatch()
         if not self._wait_ready(app):
             running = client_pids()
@@ -528,26 +554,31 @@ class Pool:
     def ensure(self, alias: str, confirm: bool = False, spawn_timeout: int = 40):
         """COM session bound to `alias`, spawning clients as needed.
 
-        Auto-launches the tenant's client. Closing a foreign client closes the
-        user's ERP window - refused without confirm=true, because COM binds the
-        FIRST registered client and must end up bound to the target tenant.
+        Auto-launches the tenant's client when NO window for it runs.
+
+        It NEVER closes anything. Killing foreign clients (the old takeover,
+        confirm=true) closed the user's ERP windows and restarted the
+        ModuleService proxy - and the session still did not move (nb03,
+        2026-12-17/18). The proven silent lever is GetMandant(want, 1); see
+        sl_outlook_addin_v2._switch_session and sl_ensure_mandant. confirm is
+        accepted and ignored.
         """
         alias = resolve(self.cfg, alias)
         plan = self.ensure_launch(alias, spawn_timeout)
         foreign = plan["other_clients"] + plan["unknown_clients"]
-        if foreign:
-            if not confirm:
+        try:
+            return self.connect(alias)
+        except TenantNotActive:
+            if foreign:
                 raise TenantNotActive(
-                    alias, plan["other_clients"][0]["mandant_arg"]
+                    alias, plan["other_clients"][0]["mandant"]
                     if plan["other_clients"] else "unknown",
-                    "foreign client processes registered (pids %s); COM binds the "
-                    "first one - call with confirm=true to close them"
-                    % [p["pid"] for p in foreign])
-            for p in foreign:
-                kill_pid(p["pid"])
-            time.sleep(2.0)
-        self.forget()
-        return self.connect(alias)
+                    "the COM session serves another tenant (client pids %s). "
+                    "Nothing was closed - the user's windows stay open. Move "
+                    "the session silently with GetMandant (sl_ensure_mandant), "
+                    "or pick the tenant in the client."
+                    % [p["pid"] for p in foreign]) from None
+            raise
 
     def state(self) -> dict:
         out = {"default": self.cfg.get("default"),
