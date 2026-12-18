@@ -775,44 +775,55 @@ def _get_mandant_blocking(want: str, cfg: dict) -> None:
         pythoncom.CoUninitialize()
 
 
+def _kill(pid: int) -> None:
+    try:
+        import subprocess
+        subprocess.run(["taskkill", "/PID", str(pid), "/F"],
+                       capture_output=True, timeout=20, creationflags=_NO_WINDOW)
+    except Exception as e:
+        _log("taskkill %s: %s" % (pid, str(e)[:120]))
+
+
 def _switch_session(want: str, cfg: dict) -> tuple:
-    """Switch the COM session to one Mandant - no user interaction.
+    """Give one Mandant the COM session, without asking the user anything.
 
-    Verified nb03 2026-12-17: GetMandant("ASERA", 1) moved the session from TK
-    to ASERA by itself ("start mandant='ASERA' benutzer='mr' ready=True").
-    Login(), LogoutIntern(), SetLogonOk(), LoginIntern() and the client start
-    alias M: do NOT move it; two clients (M:ASERA + M:TK) run in parallel but
-    every Dispatch reports the same Mandant, so exactly one tenant is served
-    at a time and the switch is on demand.
+    The session lives in SelectLine.ModuleService.exe, the proxy every client
+    spawns. Verified nb03: closing the other tenant's client, restarting the
+    proxy and starting only the wanted client (`M:<alias>`, interactive desktop,
+    Windows login auto) is what moves Mandant() - GetMandant() alone blocks
+    modally and Login()/LogoutIntern()/SetLogonOk() do nothing.
 
-    GetMandant is modal (a second call in the same process blocked >60 s), so
-    it runs on its own thread while this thread polls Mandant().
-    Returns (served_tenant, message).
+    Returns (served, message). Runs on the station's STA action thread.
     """
     want = want.upper()
     now = _session_mandant()
     if now == want:
         return want, "%s ist bereits aktiv" % want
-    running = dict(_client_processes())
+    global _SESSION_APP
+    _SESSION_APP = None
     msgs = []
-    if not any(a == want for a in running.values()):
+    allowed = _known_aliases(cfg)
+    for pid, alias in _client_processes():
+        if alias and alias != want and alias in allowed:
+            _kill(pid)
+            msgs.append("Client %s geschlossen (pid %s)" % (alias, pid))
+    ms = _tasklist_pids(MODULE_SERVICE)
+    for pid in ms:
+        _kill(pid)
+    if ms:
+        msgs.append("Sitzungs-Proxy neu gestartet (%d beendet)" % len(ms))
+    if not any(a == want for _p, a in _client_processes()):
         if _launch_visible(want):
             msgs.append("Client %s gestartet" % want)
         else:
-            msgs.append("Client %s konnte nicht gestartet werden" % want)
-    msgs.append("Sitzung dient %s -> Wechsel nach %s" % (now or "?", want))
-    import threading
-    th = threading.Thread(target=_get_mandant_blocking, args=(want, cfg), daemon=True)
-    th.start()
+            msgs.append("Client %s nicht gestartet" % want)
     deadline = time.time() + float(cfg.get("switch_timeout_s", SWITCH_TIMEOUT_SECONDS))
     while time.time() < deadline:
         served = _session_mandant()
         if served == want:
-            INSTANCES[want] = _tenant_libs()[1]("", timeout=int(cfg["ready_timeout_s"]),
-                                                take_over=False)
             msgs.append("Sitzung dient jetzt %s" % want)
             return want, " | ".join(msgs)
-        th.join(1.0)
+        time.sleep(2.0)
     msgs.append("Wechsel nach %s nicht bestaetigt (Sitzung dient %s)"
                 % (want, _session_mandant() or "?"))
     return _session_mandant(), " | ".join(msgs)
