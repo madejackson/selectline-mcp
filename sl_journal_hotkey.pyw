@@ -905,7 +905,7 @@ def _drain_worker(ctx, stop):
     each tenant gets a takeover window, writes its rows, then the other
     tenants' clients are restarted."""
     while not stop.is_set():
-        interval = ctx.mod._cfg().get("spool_drain_seconds", SPool_DRAIN_MIN)
+        interval = ctx.mod._cfg().get("spool_drain_seconds", SPOOL_DRAIN_MIN)
         if stop.wait(max(60, int(interval))):
             return
         cfg = ctx.mod._cfg()
