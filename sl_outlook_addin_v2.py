@@ -25,6 +25,7 @@ Register with the Python bitness that matches Outlook.
 import datetime as dt
 import json
 import os
+import re
 import sys
 import time
 
@@ -505,15 +506,73 @@ def _tenant_libs():
     return _TENANTS
 
 
+def _tasklist_pids(exe: str) -> list:
+    """PIDs of `exe` from tasklist CSV - no pywin32/tenant-lib dependency, so a
+    broken sl_tenants import can never look like 'no client is running'."""
+    import csv
+    import subprocess
+    try:
+        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq %s" % exe,
+                              "/FO", "CSV", "/NH"],
+                             capture_output=True, text=True, timeout=15,
+                             creationflags=_NO_WINDOW)
+        rows = list(csv.reader(out.stdout.splitlines()))
+        return [int(r[1]) for r in rows if len(r) > 1 and r[0].lower() == exe.lower()]
+    except Exception as e:
+        _log("tasklist %s: %s" % (exe, str(e)[:120]))
+        return []
+
+
+def _window_tenants() -> dict:
+    """{pid: alias} from client window titles ('Auftrag - Asera AG [ASERA]')."""
+    import ctypes
+    import ctypes.wintypes as wt
+    user32 = ctypes.windll.user32
+    CB = ctypes.WINFUNCTYPE(ctypes.c_bool, wt.HWND, wt.LPARAM)
+    found = {}
+
+    def cb(hwnd, _lparam):
+        try:
+            pid = wt.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            text = ctypes.create_unicode_buffer(256)
+            user32.GetWindowTextW(hwnd, text, 256)
+            title = text.value or ""
+            if "Auftrag" in title:
+                m = re.search(r"\[([A-Za-z0-9_]+)\]\s*$", title)
+                if m:
+                    found[pid.value] = m.group(1).upper()
+        except Exception:
+            pass
+        return True
+
+    try:
+        user32.EnumWindows.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        user32.EnumWindows.restype = ctypes.c_bool
+        user32.EnumWindows(CB, 0)
+    except Exception as e:
+        _log("fenstertitel: %s" % str(e)[:120])
+    return found
+
+
 def _client_processes() -> list:
-    """[(pid, tenant_alias)] of running clients, from launch args + window title."""
+    """[(pid, tenant_alias)] of running clients. Never empty on an internal
+    error: tasklist is the floor, the tenant lib and window titles only add the
+    alias. A false 'no client running' made the station launch extra clients."""
+    pids = _tasklist_pids(CLIENT_EXE)
+    if not pids:
+        return []
+    alias_by_pid = {}
     try:
         t, _connect = _tenant_libs()
-        return [(c["pid"], (c.get("mandant_arg") or "").upper())
-                for c in t.running_clients(CLIENT_EXE)]
+        for c in t.running_clients(CLIENT_EXE):
+            a = (c.get("mandant_arg") or "").upper()
+            if a:
+                alias_by_pid[c["pid"]] = a
     except Exception as e:
         _log("client prozesse: %s" % str(e)[:120])
-        return []
+    alias_by_pid.update(_window_tenants())
+    return [(pid, alias_by_pid.get(pid, "")) for pid in pids]
 
 
 def _attach(want: str, cfg: dict):
@@ -723,6 +782,10 @@ def _known_aliases(cfg: dict) -> set:
     return {t.upper() for t in set(cfg["tenants"].values()) | {cfg["default_tenant"]}}
 
 
+_LAST_LAUNCH = {}          # alias -> unix ts, cooldown against duplicate clients
+LAUNCH_COOLDOWN_S = 120
+
+
 def _launch_visible(alias: str) -> bool:
     """CreateProcessW with lpDesktop='winsta0\\Default' so the client gets the
     interactive desktop (a detached spawn from a service session shows no UI -
@@ -732,6 +795,23 @@ def _launch_visible(alias: str) -> bool:
     if not os.path.exists(exe):
         _log("client exe fehlt: %s" % exe)
         return False
+
+    # Only ever launch a client that is not running already. tasklist is the
+    # authority; an alias we cannot read is treated as 'running' so a scan
+    # failure never produces a duplicate client.
+    procs = _client_processes()
+    for pid, a in procs:
+        if a == alias.upper():
+            _log("client %s laeuft bereits (pid %s) - kein Start" % (alias, pid))
+            return False
+        if not a:
+            _log("client pid %s ohne Mandant-Titel - kein Start von %s" % (pid, alias))
+            return False
+    now = time.time()
+    if now - _LAST_LAUNCH.get(alias.upper(), 0) < LAUNCH_COOLDOWN_S:
+        _log("client %s:Cooldown %ds - kein Start" % (alias, LAUNCH_COOLDOWN_S))
+        return False
+    _LAST_LAUNCH[alias.upper()] = now
 
     class SI(ctypes.Structure):
         _fields_ = [("cb", ctypes.c_ulong), ("lpReserved", ctypes.c_wchar_p),
