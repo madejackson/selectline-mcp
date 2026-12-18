@@ -347,7 +347,10 @@ def _spool_flush(cfg: dict, tenant: str, app, addin) -> list:
     out, survivors = [], []
     for row in rows:
         ok, line = _journal_payload(row, cfg, app)
-        (out if ok else survivors).append(line)
+        if ok:
+            out.append(line)
+        else:
+            survivors.append(row)
     try:
         with open(path, "w", encoding="utf-8") as fh:
             for row in survivors:
@@ -546,10 +549,14 @@ def _spool_drop_noise(cfg: dict, tenant: str) -> int:
             if not line:
                 continue
             try:
-                rows.append(json.loads(line))
+                row = json.loads(line)
             except ValueError:
-                pass
+                continue
+            if isinstance(row, dict):
+                rows.append(row)
     for row in rows:
+        if not isinstance(row, dict):
+            continue
         if _is_noise(str(row.get("email") or "")):
             continue
         keep.append(row)
