@@ -160,7 +160,7 @@ Ziel-Mandant starten, Python 3.12 (64-bit) mit pywin32.
 py -3.12 -m pip install pywin32
 
 # 2. Installer holen (SHA pinnt die Dateien - Reproducible)
-$sha = '4522e3ed89c296d8cd54a40d27e7e9b0ca9e9688'
+$sha = '3345f587836400b018d05618f2b4d04ef4669d8f'
 Invoke-WebRequest -UseBasicParsing `
   "https://raw.githubusercontent.com/madejackson/selectline-mcp/$sha/install_journal.py" `
   -OutFile "$env:LOCALAPPDATA\install_journal.py"
@@ -204,7 +204,23 @@ dort nutzt der Client zusätzlich `sl_com_mcp.py` (MCP-Server) und
 `SelectLineJournal.lnk` + `SelectLine Auftrag SQL TK.lnk` +
 `SelectLine Auftrag SQL ASERA.lnk` im Startup-Ordner.
 
+## Status-Ampel im Tray-Icon
+
+Gruen = keine Warteschlangen. Orange = es liegen Eintraege bereit.
+
+Der Queue-Zaehler ist die Summe aller `journal_spool_<MANDANT>.jsonl`. Ein
+Eintrag, der sich nie schreiben laesst (Absender ohne CRM-Adresse), wandert nach
+`journal_dead.jsonl` und zaehlt nicht mehr - sonst bliebe das Icon dauerhaft
+orange. Rechtsklick -> **"Spool jetzt abarbeiten"** barbeitet die Queue sofort.
+
+`journal_dead.jsonl` (im selben Ordner) enthält Grund und Absender jeder
+verworfenen Zeile. Das sind in der Praxis Exchange-interne Absender
+(`/O=EXCHANGELABS/...`) und Externen, die kein CRM-Kontakt haben.
+
 ## Troubleshooting
+
+- **Icon bleibt orange**: `Get-Content "$env:LOCALAPPDATA\SelectLineJournal\journal_spool_ASERA.jsonl"` ansehen. Zeilen, die mit `"` (Meldungs-Text) statt `{` beginnen, stammen aus einem alten Bug - die aktuelle Version verwirft sie beim naechsten Drain.
+- **Station laeuft alten Code im Speicher**: nach jedem Deploy neu starten (Stop-Process + `spawn_interactive.py listener`).
 
 | Symptom | Ursache / Fix |
 |---|---|
